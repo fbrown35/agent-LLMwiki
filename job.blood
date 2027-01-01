@@ -278,6 +278,14 @@ pub fn sign_in(ai: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails
     let _ = done(c, "로그인")?
 }
 
+/// Opens a file as a double click would.
+fn open_file(path: str) needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    if on_windows() { let _ = start("${system_root()}/explorer.exe", [path.replace("/", "\\")], "파일 열기")?; return }
+    let c = std.sys.command("/usr/bin/open")
+    c.args = [path.clone()]
+    let _ = done(c, "파일 열기") catch { _ => fail Trouble { text: "이 파일을 열 프로그램을 찾지 못했습니다. '폴더에서 보기'로 찾아 여세요." } }
+}
+
 /// Karpathy's own text, as it came with the app.
 pub fn pattern() -> str needs { std.sys.Fs, std.sys.Process } { std.sys.Fs.read_text(resource("llm-wiki.md")) ?? "" }
 

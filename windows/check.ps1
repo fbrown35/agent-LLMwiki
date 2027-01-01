@@ -88,6 +88,9 @@ $slash = $vault.Replace('\', '/')
 Put "$data\last-vault" "$slash`n첫 노트`n0`n`nnote`n"
 Remove-Item "$bot\done", "$bot\answer"
 Ask '오래 걸리는 일'
+# A file it made before.
+Put "$bot\space\out\월간 보고서.txt" '보고서'
+Put "$bot\chat" "$([char]30)U보고서를 만들어줘$([char]30)B만들었습니다.`n`n만든 파일: 월간 보고서.txt$([char]30)U오래 걸리는 일"
 $job = Start-Process -PassThru "$app\vault_viewer.exe" '--bot 1'
 Put "$bot\pid" "$($job.Id)"
 Wait 'long job under way' { Get-Process claude -ErrorAction Ignore }
@@ -111,6 +114,17 @@ Press 'AGENTS'
 Press '열기'
 Press '중지'
 Wait 'job and its AI stopped' { $job.HasExited -and !(Get-Process claude -ErrorAction Ignore) }
+Shot 'window-made'
+Press '월간 보고서.txt'
+Wait 'made file opened' { Get-Process | Where-Object { $_.MainWindowTitle -like '*월간 보고서*' } }
+Press '다른 곳에 저장'
+function Part($id) { foreach ($one in $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id))) {
+    $b = $one.FindFirst('Descendants', (New-Object Windows.Automation.PropertyCondition $A::AutomationIdProperty, $id)); if ($b) { return $b } } }
+Wait 'save dialog opened' { Part '1001' }
+Shot 'window-save'
+(Part '1001').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue("$home2\옮긴 것.txt")
+(Part '1').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+Wait 'made file saved elsewhere' { (Test-Path "$home2\옮긴 것.txt") -and (Get-Content -Raw -Encoding utf8 "$home2\옮긴 것.txt") -eq '보고서' }
 Press '새 봇 만들기'
 Wait 'bot window opened' { (Windows-Open) -eq 3 }
 Start-Sleep 1

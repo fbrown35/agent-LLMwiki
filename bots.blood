@@ -44,6 +44,8 @@ pub struct Bot {
     pub memory: str = ""
     /// The skills it made itself.
     pub skills: Vec<str> = []
+    /// The files it has made, as paths in its `out` folder.
+    pub outs: Vec<str> = []
     pub routines: Vec<Routine> = []
     /// What is picked for the next routine.
     pub often: u64 = 1
@@ -227,6 +229,8 @@ fn refresh_bot(mut b: Bot) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     b.link = read_link(dir)
     b.memory = (std.sys.Fs.read_text("$dir/space/memory.md") ?? "").trim().clone()
     b.skills = own_skills(dir)
+    b.outs = []
+    for o in outputs(dir) { let (path, _) = o; b.outs.push(path.clone()) }
     b.shown = 0
     b.grown = true
     b.kept = []
@@ -591,13 +595,15 @@ pub fn draw_bot_window(s: State, id: u64, mut v: ui.View<Msg>) {
     }
 }
 
+const STEPS_IN: f32 = 24.0
+
 /// The conversation, oldest first, with what the bot thought and did under each request.
 fn draw_talk(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
     let t = theme(dark)
     let id = b.id
     let mine = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)), radius: 8.0 })
-    let busy = v.style(ui.Style { color: .Some(busy_ink(dark)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
-    let fold = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR), radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) })
+    let busy = v.style(ui.Style { color: .Some(busy_ink(dark)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let fold = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR), radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) })
     let all = talk(b.chat)
     let last = last_ask(all)
     v.scroll("talk", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: PAD, top: 8.0, right: PAD, bottom: 8.0 } }) { mut v =>
@@ -607,16 +613,26 @@ fn draw_talk(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
         // shortcut: shows the last 60 messages, page them when talks get longer
         for i in all.len() - std.num.min<u64>(all.len(), TALK_MOST)..all.len() {
             let (user, text) = all[i]
-            if !user { para(mut v, dark, "say$i", text, width); continue }
+            if !user {
+                let (said, files) = take_made(text, b.outs)
+                if !said.is_empty() { para(mut v, dark, "say$i", said, width) }
+                for k in 0..files.len() { draw_made(files[k], "made$i.$k", id, mut v, dark, width) }
+                continue
+            }
             v.col("ask$i", ui.Box { w: .Fixed { pt: width }, pad: ui.Insets.xy(12.0, 8.0), style: mine }) { mut v => para(mut v, dark, "text", if text.starts_with(FROM_ROOM) { first_line(text) } else { text }, width - 24.0) }
             let now = i == last
-            if now && b.job.running {
-                draw_steps(b.job.log, "steps$i", mut v, dark, width)
-                v.text("busy", "● 일하는 중…", busy)
-            } else if if now { !b.job.log.is_empty() } else { b.kept.contains(i) } {
-                let open = b.unfolded.get_view(i)
-                v.button_styled("fold$i", "${if open is .None { "▸" } else { "▾" }} 생각과 작업 과정", fold, .ShowSteps { at: id, i })
-                if open is .Some(log) { draw_steps(if now { b.job.log.clone() } else { log.to_owned() }, "steps$i", mut v, dark, width) }
+            let at_work = now && b.job.running
+            if !at_work && !(if now { !b.job.log.is_empty() } else { b.kept.contains(i) }) { continue }
+            // Set in, to tell it from what is said.
+            v.col("how$i", ui.Box { gap: 8.0, pad: ui.Insets { left: STEPS_IN, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                if at_work {
+                    draw_steps(b.job.log, "steps", mut v, dark, width - STEPS_IN)
+                    v.text("busy", "● 일하는 중…", busy)
+                } else {
+                    let open = b.unfolded.get_view(i)
+                    v.button_styled("fold", "${if open is .None { "▸" } else { "▾" }} 생각과 작업 과정", fold, .ShowSteps { at: id, i })
+                    if open is .Some(log) { draw_steps(if now { b.job.log.clone() } else { log.to_owned() }, "steps", mut v, dark, width - STEPS_IN) }
+                }
             }
         }
         if !b.job.running && !b.job.problem.is_empty() { para(mut v, dark, "trouble", b.job.problem, width) }
@@ -631,6 +647,19 @@ fn draw_talk(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
         }
         if b.job.changes.len() > 0 && !b.job.review.is_empty() { para(mut v, dark, "review", "검사 결과: ${b.job.review}", width) }
         draw_changes(b.job, b.shown, id, mut v, dark, width)
+    }
+}
+
+/// A file the bot made: its name opens it.
+fn draw_made(path: str, key: str, id: u64, mut v: ui.View<Msg>, dark: bool, width: f32) {
+    let t = theme(dark)
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let link = v.style(ui.Style { color: .Some(t.accent), font, radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)) })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, gap: 8.0, align: .Center, pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(t.surface), radius: 8.0 }) }) { mut v =>
+        v.button_styled("open", cut(mut v, path, font, width - 250.0), link, .OpenMade { at: id, path: path.clone() })
+        v.row("gap", ui.Box { w: .Fill }) { _ => }
+        press(mut v, dark, "where", "폴더에서 보기", .FindMade { at: id, path: path.clone() })
+        press(mut v, dark, "save", "다른 곳에 저장", .SaveMade { at: id, path: path.clone() })
     }
 }
 

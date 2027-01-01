@@ -144,6 +144,30 @@ fn outputs(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     out
 }
 
+const MADE: str = "만든 파일: "
+
+/// Splits what a bot said from the files it names at the end. Only files among `outs` count; when
+/// one is gone, the line stays as well.
+fn take_made(text: str, outs: [str]) -> (str, Vec<str>) {
+    let parts = text.split("\n\n")
+    let line = parts[parts.len() - 1].clone()
+    let found: Vec<str> = []
+    if !line.starts_with(MADE) { return (text.clone(), found) }
+    let names = ", ${line[MADE.len()..line.len()]}, "
+    for o in outs { if names.contains(", $o, ") { found.push(o.clone()) } }
+    let whole = std.text.join(found, ", ").len() == line.len() - MADE.len()
+    (if whole { text[0..text.len() - line.len()].trim().clone() } else { text.clone() }, found)
+}
+
+/// Whether opening it only shows it. A bot could have been talked into making something that runs.
+fn is_shown(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    for end in [".pdf", ".docx", ".xlsx", ".pptx", ".hwp", ".hwpx", ".odt", ".ods", ".odp", ".rtf", ".epub", ".md", ".txt", ".csv", ".tsv", ".json", ".html", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp3", ".wav", ".mp4"] {
+        if low.ends_with(end) { return true }
+    }
+    false
+}
+
 /// shortcut: none on Windows, which has nothing like `sandbox-exec` to shut them in with; add one before turning them on
 fn our_servers() -> Vec<Server> needs { std.sys.Fs, std.sys.Process } {
     if on_windows() { [] } else { read_servers(std.sys.Fs.read_text(resource("mcp")) ?? "") }
@@ -343,7 +367,7 @@ fn bot_work(id: u64, dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     for o in outputs(dir) { if !before.contains(o) { let (path, _) = o; made.push(path.clone()) } }
     std.sys.write_text("$dir/made", std.text.join(made, "\n"))?
     std.sys.write_text("$dir/answer", answer.trim())?
-    add_talk(dir, "B", if made.len() > 0 { "${answer.trim()}\n\n만든 파일: ${std.text.join(made, ", ")}" } else { answer })?
+    add_talk(dir, "B", if made.len() > 0 { "${answer.trim()}\n\n$MADE${std.text.join(made, ", ")}" } else { answer })?
 }
 
 pub fn bot_work_and_report(id: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost } {

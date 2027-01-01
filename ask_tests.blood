@@ -47,3 +47,29 @@ test "messages wait while the bot works, and are kept" {
         assert page_text(s.bots[0].ask) == "이어서 해줘"
     }
 }
+
+test "the files a bot made are told apart from what it said" {
+    let outs = ["a, b.pdf", "sub/표.xlsx", "old.md"]
+    let (said, files) = take_made("다 됐습니다.\n\n만든 파일: a, b.pdf, sub/표.xlsx", outs)
+    assert said == "다 됐습니다." && files.len() == 2 && files[1] == "sub/표.xlsx"
+    let (gone, left) = take_made("됐습니다.\n\n만든 파일: old.md, 없음.md", outs)
+    assert gone.contains("없음.md") && left.len() == 1
+    let (bare, one) = take_made("만든 파일: old.md", outs)
+    assert bare.is_empty() && one.len() == 1
+    let (plain, none) = take_made("old.md를 읽었습니다.", outs)
+    assert plain == "old.md를 읽었습니다." && none.len() == 0
+    assert is_shown("a/B.PDF") && !is_shown("a.command") && !is_shown("a.exe") && !is_shown("pdf")
+}
+
+test "a made file is copied to where the user wants it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.make_dir_all("/there")?
+        std.sys.write_text("/out/a.md", "new")?
+        std.sys.write_text("/there/b.md", "old")?
+        assert save_made("/out/a.md", "/there/b.md").starts_with("저장했습니다")
+        assert std.sys.Fs.read_text("/there/b.md")? == "new" && std.sys.Fs.read_text("/out/a.md")? == "new"
+        assert save_made("/out/none.md", "/there/b.md").starts_with("파일을 읽을 수 없습니다")
+        assert std.sys.Fs.read_text("/there/b.md")? == "new"
+    }
+}
