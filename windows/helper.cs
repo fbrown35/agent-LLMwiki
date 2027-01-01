@@ -152,7 +152,13 @@ static class Helper
                     {
                         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                        g.DrawImage(image, new RectangleF(0, 0, wide, high), from, GraphicsUnit.Pixel);
+                        using (var edge = new ImageAttributes())
+                        {
+                            // Otherwise the edge fades into the nothing around the picture. A part that
+                            // reaches outside it is to show that nothing.
+                            if (from.Left >= 0 && from.Top >= 0 && from.Right <= image.Width && from.Bottom <= image.Height) edge.SetWrapMode(WrapMode.TileFlipXY);
+                            g.DrawImage(image, new Rectangle(0, 0, wide, high), from.X, from.Y, from.Width, from.Height, GraphicsUnit.Pixel, edge);
+                        }
                     }
                     using (Bitmap done = a.Length == 4 ? (Bitmap)canvas.Clone() : Rounded(canvas, side / 5f)) Save(done, a[2]);
                 }

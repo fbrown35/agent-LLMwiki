@@ -59,7 +59,7 @@ $b = New-Object Drawing.Bitmap 40, 20; for ($x = 0; $x -lt 40; $x++) { for ($y =
 $b.Save("$env:TEMP\red.png")
 Is 'picture shrunk' ((Help-Me picture "$env:TEMP\red.png" "$env:TEMP\red.raw" 10) -eq 0 -and $said.Trim() -eq '10 5')
 $raw = [IO.File]::ReadAllBytes("$env:TEMP\red.raw")
-Is 'picture is RGBA' ($raw.Length -eq 200 -and $raw[0] -gt 250 -and $raw[2] -lt 5 -and $raw[3] -gt 250)
+Is "picture is RGBA: $($raw[0..3])" ($raw.Length -eq 200 -and $raw[0] -gt 250 -and $raw[2] -lt 5 -and $raw[3] -gt 250)
 Is 'picture cut out' ((Help-Me picture "$env:TEMP\red.png" "$env:TEMP\red.raw" 16 0.25 0 0.5) -eq 0 -and (Get-Item "$env:TEMP\red.raw").Length -eq 1024)
 
 # curl takes the secret from its environment only from 8.3 on.
