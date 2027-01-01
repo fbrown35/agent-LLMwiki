@@ -145,7 +145,7 @@ fn left_over(id: u64, job: Job) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 fn app_runs(app: u64) -> bool needs { std.sys.Process } {
-    if on_windows() { return win_runs(app) }
+    if on_windows() { return runs(app) }
     let ps = std.sys.command("/bin/ps")
     ps.args = ["-p", "$app"]
     let there = std.sys.Process.run_status(ps) catch { _ => return false }

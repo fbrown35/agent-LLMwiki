@@ -1,0 +1,92 @@
+namespace vault_viewer
+
+test "a task is due once after each of its times" {
+    // 1970-01-05 was a Monday.
+    let monday: i64 = 4 * DAY
+    let daily = Routine { often: 1, hour: 9 }
+    assert !is_due(daily, monday + 8 * 3600, monday + 9 * 3600 - 1)
+    assert is_due(daily, monday + 8 * 3600, monday + 9 * 3600)
+    assert !is_due(daily, monday + 9 * 3600 + 5, monday + 20 * 3600)
+    // Missed for days, it still comes once.
+    assert is_due(daily, monday, monday + 5 * DAY)
+    let work = Routine { often: 2, hour: 9 }
+    let friday = monday + 4 * DAY + 10 * 3600
+    assert !is_due(work, friday, friday + 2 * DAY) && is_due(work, friday, monday + 7 * DAY + 9 * 3600)
+    let sunday = Routine { often: 9, hour: 0 }
+    assert !is_due(sunday, monday, monday + 6 * DAY - 1) && is_due(sunday, monday, monday + 6 * DAY)
+    let hourly = Routine { often: 0 }
+    assert !is_due(hourly, monday + 10, monday + 3599) && is_due(hourly, monday + 10, monday + 3600)
+}
+
+test "a name that begins another is not called by it" {
+    assert called("@봇 10 봐줘", ["봇 1", "봇 10"]) == [false, true]
+    assert called("@봇 1 그리고 @봇 10", ["봇 1", "봇 10"]) == [true, true]
+    assert called("봇 1 봐줘", ["봇 1"]) == [false]
+}
+
+test "a message reaches only bots of the same folder, and not through too many of them" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        for one in [("/v", "비서"), ("/v", "연구원"), ("/other", "남")] {
+            let (root, name) = one
+            std.sys.write_text("${bot_dir(make_bot(root)?)}/name", name)?
+        }
+        let _ = make_room("/v")?
+        let all = mates(1)
+        assert all.len() == 1 && all[0].name == "연구원"
+        assert told("{\"tell\":\"@연구원\",\"message\":\"찾아줘\"}") == .Some(("연구원", "찾아줘")) && told("{\"use\":\"x\"}") is .None
+        assert tell(1, "남", "안녕").contains("없습니다")
+        std.sys.write_text("${bot_dir(1)}/hops", "$HOPS")?
+        assert tell(1, "연구원", "안녕").contains("여러 봇")
+        // A bot that waits for the user keeps its question.
+        std.sys.write_text("${bot_dir(1)}/hops", "0")?
+        put("${bot_dir(2)}/wants", "x\t무엇\tweb\tnpx\t-y\tx@1\n이유")?
+        assert tell(1, "연구원", "안녕").contains("허락") && std.sys.Fs.exists("${bot_dir(2)}/wants")?
+    }
+}
+
+test "memory is told up to a limit, and a copy takes it along without the talk or what was allowed" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let dir = bot_dir(make_bot("/v")?)
+        put("$dir/space/memory.md", "짧은 답을 좋아함")?
+        put("$dir/space/skills/내것/SKILL.md", "---\ndescription: 시험\n---")?
+        for name in ["chat", "mcp", "telegram", "routines"] { put("$dir/$name", "x")? }
+        assert memory_part("$dir/space", false).contains("짧은 답을 좋아함")
+        let to = bot_dir(copy_bot(1)?)
+        assert std.sys.Fs.read_text("$to/space/memory.md")? == "짧은 답을 좋아함" && std.sys.Fs.read_text("$to/name")? == "봇 1 복사본"
+        assert std.sys.Fs.exists("$to/space/skills/내것/SKILL.md")?
+        for name in ["chat", "mcp", "telegram", "routines"] { assert !std.sys.Fs.exists("$to/$name")? }
+        put("$dir/space/memory.md", "가".repeat(MEMORY_MOST))?
+        let part = memory_part("$dir/space", true)
+        assert part.contains("줄여 쓰세요") && part.contains("history.md") && part.len() < MEMORY_MOST + 2_500
+    }
+}
+
+test "routines are kept, and both kinds of window draw" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let _ = make_bot("/v")?
+        let _ = make_room("/v")?
+        let s = State {}
+        for id in bot_ids() { let b = load_bot(id); b.window = id; mount_bot(mut b, mut s.pages); s.bots.push(move b) }
+        assert !s.bots[0].room && s.bots[1].room && s.bots[1].name == "단체 대화"
+        bot_step(mut s, .BotRoutine { at: 1, act: .Add })
+        assert s.bots[0].routines.len() == 0 && !s.bots[0].notice.is_empty()
+        write_routines(bot_dir(1), [Routine { often: 4, hour: 7, last: 5, task: "한 줄\n\t두 줄" }])?
+        let back = read_routines(bot_dir(1))
+        assert back.len() == 1 && back[0].task == "한 줄\n\t두 줄" && back[0].last == 5 && when(back[0]) == "매주 화요일 7시"
+        s.bots[0].routines = back
+        bot_step(mut s, .BotRoutine { at: 1, act: .Flip(0) })
+        assert !read_routines(bot_dir(1))[0].on
+        let sh = ui.FakeShell {}
+        for id in bot_ids() {
+            let w = ui.Scene.open<Msg>(1024, 700.0, 2400.0)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, |s: State, mut v: ui.View<Msg>| draw_bot_window(s, id, mut v))
+        }
+        bot_step(mut s, .BotRoutine { at: 1, act: .Drop(0) })
+        assert read_routines(bot_dir(1)).len() == 0
+        bot_step(mut s, .NewRoom)
+        assert is_room(3) && s.bots.len() == 3 && s.bots[2].room
+    }
+}

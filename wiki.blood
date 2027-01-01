@@ -133,14 +133,3 @@ pub fn apply(root: str, base: str, work: str, list: [Change]) -> Vec<str> needs 
     }
     blocked
 }
-
-/// Puts the files that came with an accepted job beside the other originals.
-pub fn keep_files(root: str, job: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Trouble } {
-    let files: Vec<str> = []
-    for f in std.sys.Fs.list("$job/attached") catch { _ => return } { files.push("$job/attached/${f.name}") }
-    if files.len() == 0 { return }
-    // The copy has no links, so this one would lead out of the vault.
-    if std.sys.Fs.exists("$root/raw")? && !std.sys.Fs.exists("$job/base/raw")? { fail Trouble { text: "raw/가 다른 곳을 가리켜 첨부 파일을 넣지 않았습니다." } }
-    std.sys.Fs.make_dir_all("$root/raw")?
-    let _ = add_files(files, "$root/raw", "$root/raw")?
-}

@@ -1,0 +1,148 @@
+/// Which AI programs have the open folder as their workspace. Each writes down the folders it works
+/// in; only that and the time are read, never what was said.
+namespace vault_viewer
+
+/// What was used this lately counts as at work: most of them do not say when they are done.
+const FRESH_NS: i64 = 300_000_000_000
+/// A conversation older than this no longer counts as open.
+const DAY_NS: i64 = 86_400_000_000_000
+
+/// A path may be written in several ways, above all a Korean one, so the folders themselves are compared.
+fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() { return false }
+    let x = std.sys.Fs.stat(a) catch { _ => return false }
+    let y = std.sys.Fs.stat(b) catch { _ => return false }
+    x == y
+}
+
+/// Each of these gives `.Some(true)` while the program is at work in `root`, `.Some(false)` while it
+/// only has it open, and `.None` when it does not.
+fn claude_in(root: str) -> Option<bool> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = "${home()}/.claude/sessions"
+    let out: Option<bool> = .None
+    for e in std.sys.Fs.list(dir) catch { _ => return .None } {
+        // A file for each session, named after its process.
+        if !e.name.ends_with(".json") { continue }
+        let pid = std.num.parse_u64(e.name[0..e.name.len() - 5]) catch { _ => continue }
+        let v = std.json.Value.parse(std.sys.Fs.read_text("$dir/${e.name}") ?? "") catch { _ => continue }
+        if !same_folder(field(v, "cwd"), root) || !runs(pid) { continue }
+        if field(v, "status") == "busy" { return .Some(true) }
+        out = .Some(false)
+    }
+    out
+}
+
+const LINE_MOST: u64 = 1_000_000
+
+/// The first line of a file that may be very long.
+fn first_of(file: str) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(file, .Read) catch { _ => return "" }
+    let all = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < LINE_MOST {
+        let n = std.sys.Fs.read_at(fd, at, 65536, mut all) catch { _ => 0u64 }
+        at += n
+        if n == 0 || !(std.bytes.rfind_byte(all.view_of(), 10u8) is .None) { break }
+    }
+    std.sys.Fs.close(move fd) catch { _ => {} }
+    std.text.from_utf8_lossy(all.view_of()).split("\n")[0].clone()
+}
+
+fn lately(at: i64, now: i64) -> Option<bool> { if at < now - DAY_NS { .None } else { .Some(at >= now - FRESH_NS) } }
+
+/// shortcut: looks at every session file each time, go by the newest folders when there are tens of thousands
+fn codex_in(root: str, now: i64) -> Option<bool> needs { std.sys.Env, std.sys.Fs } {
+    let report = std.fs_ops.walk_dir_report("${home()}/.codex/sessions") catch { _ => return .None }
+    let last: i64 = 0
+    for e in report.entries {
+        // Older ones are packed, as `.jsonl.zst`.
+        if e.is_dir || !e.path.ends_with(".jsonl") { continue }
+        let s = std.sys.Fs.stat(e.path) catch { _ => continue }
+        if s.modified.ns <= last || lately(s.modified.ns, now) is .None { continue }
+        let v = std.json.Value.parse(first_of(e.path)) catch { _ => continue }
+        if v.get_view("payload") is .Some(p) && same_folder(field(p, "cwd"), root) { last = s.modified.ns }
+    }
+    lately(last, now)
+}
+
+/// Grok Build keeps the list of folders connected to it, in the place of the editor it is made from.
+fn grok_in(root: str, now: i64) -> Option<bool> needs { std.sys.Env, std.sys.Fs } {
+    let file = "${home()}/${if on_windows() { "AppData/Roaming" } else { "Library/Application Support" }}/Cursor/molten/sidebar-state.json"
+    let v = std.json.Value.parse(std.sys.Fs.read_text(file) catch { _ => return .None }) catch { _ => return .None }
+    let list = v.get_view("workspaces")?
+    for i in 0..list.len() {
+        let .Some(w) = list.at_view(i) else { continue }
+        if !same_folder(field(w, "path"), root) { continue }
+        let at = if w.get_view("lastUsedAtMs") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+        return .Some(at >= (now - FRESH_NS) / 1_000_000)
+    }
+    .None
+}
+
+/// The conversations of the last day: their folders, a tab, and when each was last used.
+const TALKS: str = "select workspace_uris || char(9) || strftime('%s', substr(last_modified_time, 1, 19)) from conversation_summaries where last_modified_time > datetime('now', '-1 day')"
+
+/// Antigravity's app and its command line keep a database each.
+/// shortcut: not on Windows, which comes without `sqlite3`; add Blood's own SQLite package when it is asked for
+fn antigravity_in(root: str, now: i64) -> Option<bool> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Option<bool> = .None
+    for name in ["antigravity", "antigravity-cli"] {
+        let file = "${home()}/.gemini/$name/conversation_summaries.db"
+        if on_windows() || !(std.sys.Fs.exists(file) ?? false) { continue }
+        let c = std.sys.command("/usr/bin/sqlite3")
+        // While the program is off its database may not open, and then it is not at work either.
+        c.args = ["-readonly", file, TALKS]
+        std.sys.timeout(mut c, 2_000_000_000)
+        let rows = std.sys.Process.run_status(c) catch { _ => continue }
+        if talks_in(rows.stdout, root, now) is .Some(busy) { if busy { return .Some(true) }; out = .Some(false) }
+    }
+    out
+}
+
+fn talks_in(rows: str, root: str, now: i64) -> Option<bool> needs { std.sys.Fs } {
+    let out: Option<bool> = .None
+    for row in rows.split("\n") {
+        let p = row.split("\t")
+        if p.len() != 2 { continue }
+        let uris = std.json.Value.parse(p[0]) catch { _ => continue }
+        for i in 0..uris.len() {
+            let .Some(u) = uris.at_view(i) else { continue }
+            let path = ""
+            std.enc.push_percent_decode_lossy(mut path, (u.as_str() ?? "").replace("file://", ""))
+            if !same_folder(path, root) { continue }
+            if (std.num.parse_u64(p[1]) ?? 0) >= ((now - FRESH_NS) / 1_000_000_000).to_u64() { return .Some(true) }
+            out = .Some(false)
+        }
+    }
+    out
+}
+
+/// The programs that are running, one path to a line.
+/// shortcut: not asked on Windows, so there only recent work shows; use `tasklist` once the names are known
+fn running() -> str needs { std.sys.Process } {
+    let c = std.sys.command("/bin/ps")
+    c.args = ["-axo", "comm="]
+    let out = std.sys.Process.run_status(c) catch { _ => return "" }
+    out.stdout
+}
+
+/// Looks again; true when something changed.
+pub fn watch(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(vault) = s.vault else { return false }
+    let root = vault.root.clone()
+    let at = std.sys.Clock.wall().ns
+    let now: Vec<(str, bool)> = []
+    if claude_in(root) is .Some(busy) { now.push(("Claude Code", busy)) }
+    let on = if on_windows() { "" } else { running() }
+    for one in [("Codex", "/codex\n"), ("Antigravity", "/Antigravity.app/"), ("Grok Build", "/Grok Build.app/")] {
+        let (name, mark) = one
+        // Antigravity has a command line too.
+        let is_on = on.contains(mark) || on.contains("\n${mark[1..mark.len()]}") || (name == "Antigravity" && on.contains("agy\n"))
+        if !is_on && !on_windows() { continue }
+        let found = if name == "Codex" { codex_in(root, at) } else if name == "Grok Build" { grok_in(root, at) } else { antigravity_in(root, at) }
+        if found is .Some(busy) && (busy || is_on) { now.push((name.clone(), busy)) }
+    }
+    if now == s.users { return false }
+    s.users = move now
+    true
+}

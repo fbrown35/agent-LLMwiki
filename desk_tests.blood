@@ -1,54 +1,52 @@
 namespace vault_viewer
 
-/// A finished job for /v, waiting for a decision.
-fn waiting() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let job = job_dir()
-    for dir in ["/v", "$job/base"] { put("$dir/AGENTS.md", "rules")?; put("$dir/A.md", "old")? }
-    put("$job/work/AGENTS.md", "rules")?
-    put("$job/work/A.md", "new")?
-    put("$job/work/B.md", "[[A]]")?
-    put("$job/root", "/v")?
-    put("$job/task", "정리")?
-    put("$job/review", "통과")?
-    put("$job/done", "")?
+/// The open folder /v, with a bot whose changes wait for a decision.
+fn waiting() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = make_bot("/v")?
+    for dir in ["/v", "${bot_dir(1)}/base"] { put("$dir/AGENTS.md", "rules")?; put("$dir/A.md", "old")? }
+    for f in [("vault/AGENTS.md", "rules"), ("vault/A.md", "new"), ("vault/B.md", "[[A]]")] { let (name, text) = f; put("${bot_dir(1)}/space/$name", text)? }
+    for f in [("task", "정리"), ("review", "통과"), ("done", "")] { let (name, text) = f; put("${bot_dir(1)}/$name", text)? }
     let s = State {}
     let _ = load(mut s, "/v")
-    desk_step(mut s, .ShowAi)
+    s.bots = [load_bot(1)]
+    desk_step(mut s, .ShowAgents)
     s
 }
 
 test "nothing reaches the vault until the changes are accepted" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
         std.sys.Env.Test.set("HOME", "/home")
         let s = waiting()?
-        assert s.ready && !s.job.running && s.job.changes.len() == 2
+        assert s.ready && s.bots[0].job.changes.len() == 2
         assert std.sys.Fs.read_text("/v/A.md")? == "old"
-        desk_step(mut s, .Accept)
+        bot_step(mut s, .BotAccept(1))
         assert std.sys.Fs.read_text("/v/A.md")? == "new"
-        assert s.job.changes.len() == 0
+        assert s.bots[0].job.changes.len() == 0
         assert s.vault is .Some(v) && v.notes.len() == 3
     }
 }
 
-test "discarding leaves the vault alone, and an undecided job is not replaced" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+test "discarding leaves the vault alone" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
         std.sys.Env.Test.set("HOME", "/home")
         let s = waiting()?
-        let refused = false
-        start_job("/other", "x", []) catch { Trouble { .. } => refused = true }
-        assert refused && read_job("/v").changes.len() == 2
-        desk_step(mut s, .Discard)
+        bot_step(mut s, .BotDiscard(1))
         assert std.sys.Fs.read_text("/v/A.md")? == "old" && !std.sys.Fs.exists("/v/B.md")?
-        assert s.job.changes.len() == 0
+        assert s.bots[0].job.changes.len() == 0
     }
 }
 
-test "the AI screen draws, and a SOUL.md changed outside is kept beside the edited one" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+test "both screens draw, and a SOUL.md changed outside is kept beside the edited one" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
         std.sys.Env.Test.set("HOME", "/home")
         let s = waiting()?
+        s.users = [("Codex", true), ("Grok Build", false)]
         let w = ui.Scene.open<Msg>(1024, 900.0, 2400.0)
         let sh = ui.FakeShell {}
+        assert s.agents && !s.ai
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        desk_step(mut s, .ShowAi)
+        assert s.ai && !s.agents
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         put("/v/SOUL.md", "outside")?
         let old = move s.soul
@@ -64,4 +62,38 @@ test "the AI screen draws, and a SOUL.md changed outside is kept beside the edit
 test "only the checker's first line decides whether the writer goes again" {
     for bad in ["문제 있음\n- 링크", "\n**문제 있음**\n이유"] { assert found_trouble(bad) }
     for good in ["통과\n전에는 문제 있음", "검사하지 못했습니다. 시간", ""] { assert !found_trouble(good) }
+}
+
+test "starting a wiki gives the sorting to a bot, and the next time to the same one" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        put("/v/raw/a.txt", "x")?
+        let s = State {}
+        let _ = load(mut s, "/v")
+        desk_step(mut s, .Prepare)
+        assert s.ready && s.bots.len() == 1 && s.bots[0].name == "사서" && s.bots[0].open && s.bots[0].root == "/v"
+        assert std.sys.Fs.read_text("${bot_dir(s.bots[0].id)}/task")? == INGEST
+        s.bots[0].job.running = false
+        give(mut s, "/v", LINT)
+        assert s.bots.len() == 1
+    }
+}
+
+test "the dark look is off at first, and is remembered once chosen" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all(support())?
+        // As an older version wrote it.
+        std.sys.write_text("${support()}/ai", "0\n1\nc\nu\nm")?
+        assert !read_setup().dark && read_setup().model == "m"
+        // No folder is open yet.
+        let s = State {}
+        open_desk(mut s)
+        desk_step(mut s, .Dark(true))
+        assert read_setup().dark && read_setup().model == "m"
+        let w = ui.Scene.open<Msg>(1024, 900.0, 2400.0)
+        let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+        desk_step(mut s, .Dark(false))
+        assert !read_setup().dark
+    }
 }

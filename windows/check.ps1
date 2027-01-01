@@ -13,7 +13,7 @@ Is 'files in place' ((Test-Path "$app\vault_viewer.exe") -and (Test-Path "$app\h
 $home2 = Join-Path $env:TEMP '시험 사용자'
 Remove-Item -Recurse -Force $home2 -ErrorAction Ignore
 $vault = "$home2\내 위키"; $data = "$home2\AppData\Local\Vault Viewer"; $bin = "$home2\.local\bin"
-New-Item -ItemType Directory -Force "$vault\.obsidian", "$vault\raw", "$data\job\attached", $bin | Out-Null
+New-Item -ItemType Directory -Force "$vault\.obsidian", "$vault\raw", "$data\bots\1\space\files", "$data\bots\1\space\out", "$data\bots\1\space\skills", "$data\tools", $bin | Out-Null
 $utf8 = New-Object Text.UTF8Encoding $false
 function Put($file, $text) { [IO.File]::WriteAllText($file, $text, $utf8) }
 Put "$vault\첫 노트.md" "# 첫 노트`n`n[[둘째]]로 가는 링크`n"
@@ -25,7 +25,7 @@ class P { static int Main(string[] a) {
     if (a.Length > 0 && a[0] == "auth") return 0;
     string asked = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8).ReadToEnd();
     if (asked.Contains("오래")) System.Threading.Thread.Sleep(60000);
-    File.AppendAllText("첫 노트.md", "덧붙인 줄\n");
+    File.AppendAllText("vault/첫 노트.md", "덧붙인 줄\n");
     byte[] o = Encoding.UTF8.GetBytes("끝 " + asked.Contains("할 일: 시험") + " [" + Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY") + "]");
     Console.OpenStandardOutput().Write(o, 0, o.Length); return 0; } }
 '@
@@ -34,18 +34,21 @@ Is 'stand-in built' ($LASTEXITCODE -eq 0)
 $env:USERPROFILE = $home2
 $env:ANTHROPIC_API_KEY = 'leak'
 
-# The worker.
+# A bot's worker. Its document tools are not what is tried here, so they count as installed.
+$bot = "$data\bots\1"
+Put "$data\tools\ready" ''
 Put "$data\ai" "0`n4`nm`nhttps://api.openai.com/v1`nm"
-Put "$data\job\root" $vault.Replace('\', '/')
-Put "$data\job\task" '할 일: 시험'
-Put "$data\job\attached\첨부.txt" 'x'
-Start-Process -Wait "$app\vault_viewer.exe" '--work'
-$done = Get-Content -Raw -Encoding utf8 "$data\job\done"
+Put "$bot\root" $vault.Replace('\', '/')
+Put "$bot\name" '비서'; Put "$bot\ai" '0'; Put "$bot\about" ''
+function Ask($text) { Put "$bot\task" $text; Put "$bot\chat" "$([char]30)U$text" }
+Ask '할 일: 시험'
+Start-Process -Wait "$app\vault_viewer.exe" '--bot 1'
+$done = Get-Content -Raw -Encoding utf8 "$bot\done"
 Is "job ended well: $done" (!$done)
-$answer = Get-Content -Raw -Encoding utf8 "$data\job\answer"
+$answer = Get-Content -Raw -Encoding utf8 "$bot\answer"
 Is "prompt arrived, key did not: $answer" ($answer -eq '끝 True []')
-Is 'copy changed, vault not' ((Get-Content -Raw -Encoding utf8 "$data\job\work\첫 노트.md").Contains('덧붙인') -and !(Get-Content -Raw -Encoding utf8 "$vault\첫 노트.md").Contains('덧붙인'))
-Is 'attachment copied, dot files not' ((Test-Path "$data\job\work\raw\첨부.txt") -and !(Test-Path "$data\job\base\.obsidian"))
+Is 'copy changed, vault not' ((Get-Content -Raw -Encoding utf8 "$bot\space\vault\첫 노트.md").Contains('덧붙인') -and !(Get-Content -Raw -Encoding utf8 "$vault\첫 노트.md").Contains('덧붙인'))
+Is 'dot files not copied' (!(Test-Path "$bot\base\.obsidian"))
 
 # The helper.
 function Help-Me { $i = New-Object Diagnostics.ProcessStartInfo "$app\helper.exe", ($args -join ' '); $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true; $i.StandardOutputEncoding = $utf8
@@ -70,27 +73,33 @@ function Shot($name) { $s = [Windows.Forms.SystemInformation]::VirtualScreen; $i
     $g = [Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($s.Location, [Drawing.Point]::Empty, $s.Size); $i.Save((Join-Path (Resolve-Path dist) "$name.png")) }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $A = [Windows.Automation.AutomationElement]
-# Found the way a screen reader finds it.
+# Found the way a screen reader finds it, in any of the app's windows.
+function Find($name) { foreach ($one in $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id))) {
+    $b = $one.FindFirst('Descendants', (New-Object Windows.Automation.PropertyCondition $A::NameProperty, $name)); if ($b) { return $b } } }
 function Press($name) { Wait "pressed $name" ({
-    $b = $A::FromHandle($w.MainWindowHandle).FindFirst('Descendants', (New-Object Windows.Automation.PropertyCondition $A::NameProperty, $name))
+    $b = Find $name
     if (!$b) { return $false }
     $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); $true }) }
 function Windows-Open { $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id)).Count }
 
 Put "$vault\AGENTS.md" "# 규칙`n"
-# A job that is under way, in the folder that was open last.
+# A bot that is at work, for the folder that was open last.
 $slash = $vault.Replace('\', '/')
 Put "$data\last-vault" "$slash`n첫 노트`n0`n`nnote`n"
-Remove-Item -Recurse "$data\job\base", "$data\job\work", "$data\job\done", "$data\job\answer"
-Put "$data\job\task" '오래 걸리는 일'
-$job = Start-Process -PassThru "$app\vault_viewer.exe" '--work'
-Put "$data\job\pid" "$($job.Id)"
+Remove-Item "$bot\done", "$bot\answer"
+Ask '오래 걸리는 일'
+$job = Start-Process -PassThru "$app\vault_viewer.exe" '--bot 1'
+Put "$bot\pid" "$($job.Id)"
 Wait 'long job under way' { Get-Process claude -ErrorAction Ignore }
 
+# A Claude Code session in the folder, which this script stands in for.
+New-Item -ItemType Directory -Force "$home2\.claude\sessions" | Out-Null
+Put "$home2\.claude\sessions\$PID.json" (@{ cwd = $vault; status = 'busy' } | ConvertTo-Json)
 $w = Start-Process -PassThru "$app\vault_viewer.exe"
 Wait 'window opened' { $w.Refresh(); if ($w.HasExited) { throw "the app ended: $($w.ExitCode)" }; $w.MainWindowHandle -ne 0 }
 Start-Sleep 1
 Shot 'window'
+Wait 'session in the folder shown' { Find '● Claude Code 사용 중' }
 Press '그래프'
 Start-Sleep 1
 Shot 'window-graph'
@@ -98,10 +107,12 @@ Press 'AI'
 Wait 'window started a worker' { Test-Path "$data\ai-status" }
 "status: $((Get-Content "$data\ai-status") -join ' ')"
 Is 'Claude found' ((Get-Content "$data\ai-status")[0] -eq 'yes')
+Press 'AGENTS'
+Press '열기'
 Press '중지'
 Wait 'job and its AI stopped' { $job.HasExited -and !(Get-Process claude -ErrorAction Ignore) }
 Press '새 봇 만들기'
-Wait 'bot window opened' { (Windows-Open) -eq 2 }
+Wait 'bot window opened' { (Windows-Open) -eq 3 }
 Start-Sleep 1
 Shot 'window-bot'
 Is 'still running' (!$w.HasExited)

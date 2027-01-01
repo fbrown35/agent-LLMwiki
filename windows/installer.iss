@@ -2,7 +2,7 @@
 [Setup]
 AppId=local.vault-viewer
 AppName=Vault Viewer
-AppVersion=0.3.0
+AppVersion=0.4.0
 AppPublisher=Vault Viewer
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\Vault Viewer
@@ -13,6 +13,7 @@ MinVersion=10.0.19041
 UninstallDisplayIcon={app}\vault_viewer.exe
 OutputDir=..\dist
 OutputBaseFilename=VaultViewer-windows-x64-setup
+SetupIconFile=..\icon\app.ico
 WizardStyle=modern
 
 [Languages]

@@ -37,16 +37,22 @@ fn post(job: str, url: str, header: str, key: str, body: str) -> std.json.Value 
 struct Tool { name: str, about: str, params: str }
 
 fn tools(writes: bool) -> Vec<Tool> {
-    let path = "\"path\":{\"type\":\"string\",\"description\":\"위키 폴더부터의 경로\"}"
+    let path = "\"path\":{\"type\":\"string\",\"description\":\"작업 폴더부터의 경로\"}"
     let all: Vec<Tool> = [
-        Tool { name: "list_files", about: "위키의 모든 파일 경로", params: "{\"type\":\"object\",\"properties\":{}}" }
+        Tool { name: "list_files", about: "작업 폴더의 모든 파일 경로", params: "{\"type\":\"object\",\"properties\":{}}" }
         Tool { name: "read_file", about: "텍스트 파일 하나의 내용", params: "{\"type\":\"object\",\"properties\":{$path},\"required\":[\"path\"]}" }
     ]
     if writes {
-        all.push(Tool { name: "write_file", about: "노트 하나를 이 내용 전체로 쓰거나 새로 만듭니다. .md만 되고 raw/는 안 됩니다."
+        all.push(Tool { name: "write_file", about: "파일 하나를 이 내용 전체로 쓰거나 새로 만듭니다. vault/, out/, skills/ 안의 .md와 memory.md, need.json만 되고 vault/raw/는 안 됩니다."
             params: "{\"type\":\"object\",\"properties\":{$path,\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}" })
     }
     all
+}
+
+/// What an AI without hands may write: notes in the copy of the vault, results for the user, its own
+/// memory and skills, and what it asks of the app.
+fn may_hand_in(path: str) -> bool {
+    if path.starts_with("vault/") { may_write(path[6..path.len()]) } else { path == "memory.md" || path == "need.json" || ((path.starts_with("out/") || path.starts_with("skills/")) && may_write(path)) }
 }
 
 const READ_MOST: u64 = 400_000
@@ -60,14 +66,14 @@ pub fn use_tool(work: str, name: str, input: std.json.Value, writes: bool) -> st
         return std.text.join(out, "\n")
     }
     let path = field(input, "path")
-    if !is_inside(path) { fail Trouble { text: "위키 폴더 안의 경로가 아닙니다." } }
+    if !is_inside(path) { fail Trouble { text: "작업 폴더 안의 경로가 아닙니다." } }
     if name == "read_file" {
         let text = std.sys.Fs.read_text("$work/$path") catch { _ => fail Trouble { text: "텍스트 파일로 읽을 수 없습니다: $path" } }
         if text.len() > READ_MOST { fail Trouble { text: "파일이 너무 큽니다: $path" } }
         return text
     }
     if name != "write_file" || !writes { fail Trouble { text: "없는 도구입니다: $name" } }
-    if !may_write(path) { fail Trouble { text: "쓸 수 없는 파일입니다: $path" } }
+    if !may_hand_in(path) { fail Trouble { text: "쓸 수 없는 파일입니다: $path" } }
     let .Some(content) = input.get_view("content") else { fail Trouble { text: "content가 없습니다." } }
     let .Some(text) = content.as_str() else { fail Trouble { text: "content가 글이 아닙니다." } }
     try {
@@ -133,7 +139,8 @@ pub fn open_turn(work: str, reply: std.json.Value, writes: bool) -> Turn needs {
 
 const TURNS: u64 = 100
 
-fn run_api(a: Setup, ai: u64, job: str, brief: str, task: str, writes: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost } fails { Trouble } {
+/// Lets the AI work on the files in `space`; `job` holds what is sent and received.
+fn run_api(a: Setup, ai: u64, job: str, space: str, brief: str, task: str, writes: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost } fails { Trouble } {
     let claude = ai == CLAUDE_API
     if !claude && !is_safe_url(a.url) { fail Trouble { text: "API 주소는 https://로 시작해야 합니다." } }
     let model = if claude { a.claude_model } else { a.model }
@@ -153,7 +160,7 @@ fn run_api(a: Setup, ai: u64, job: str, brief: str, task: str, writes: bool) -> 
     if claude {
         head = "$head,\"max_tokens\":16000,\"cache_control\":{\"type\":\"ephemeral\"},\"system\":${quote(brief)}"
         // Settings only the default model is known to take; a declined request goes to another Claude.
-        if model == "claude-opus-5-6" { head = "$head,\"output_config\":{\"effort\":\"medium\"},\"fallbacks\":\"default\"" }
+        if model == "claude-opus-5-6" { head = "$head,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"medium\"},\"fallbacks\":\"default\"" }
     } else {
         messages.push("{\"role\":\"system\",\"content\":${quote(brief)}}")
     }
@@ -161,11 +168,9 @@ fn run_api(a: Setup, ai: u64, job: str, brief: str, task: str, writes: bool) -> 
     // shortcut: a job ends after 100 requests, raise it when real jobs run out
     for _ in 0..TURNS {
         let body = "$head,\"messages\":[${std.text.join(messages, ",")}]}"
-        let turn = if claude {
-            claude_turn("$job/work", post(job, "https://api.anthropic.com/v1/messages", "x-api-key: ", key, body)?, writes)?
-        } else {
-            open_turn("$job/work", post(job, "${a.url}/chat/completions", "authorization: Bearer ", key, body)?, writes)?
-        }
+        let reply = if claude { post(job, "https://api.anthropic.com/v1/messages", "x-api-key: ", key, body)? } else { post(job, "${a.url}/chat/completions", "authorization: Bearer ", key, body)? }
+        note_steps(job, reply_steps(claude, reply))
+        let turn = if claude { claude_turn(space, reply, writes)? } else { open_turn(space, reply, writes)? }
         if turn.messages.len() == 0 { return turn.answer }
         for m in turn.messages { messages.push(m.clone()) }
     }

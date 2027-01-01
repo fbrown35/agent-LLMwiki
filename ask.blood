@@ -9,6 +9,8 @@ pub fn new_page(mut n: u64, text: str, window: u64) -> Option<Page> {
     n += 1
     let doc = ui.SharedDocument.new(ui.key("page").child("$n"), text.clone(), ui.doc.HistoryLimit {}, 1)?
     let pane = doc.mount(ui.key("pane").child("$n"), window)?
+    // Typing goes on after the text.
+    let _ = doc.position(pane, doc.rev(), ui.doc.Selection { anchor: doc.len(), caret: doc.len() }, 0.0)
     .Some(Page { doc: move doc, pane })
 }
 
@@ -26,17 +28,20 @@ pub fn edit_page(mut p: Option<Page>, change: ui.EditorChange) {
     p = .Some(Page { doc: move doc, pane: page.pane })
 }
 
-/// Speech being written into input box `at`, after the text that was there `before`.
-pub struct Voice { pub at: u64, pub pid: u64, pub before: str, pub heard: str = "" }
+/// Speech being written into the input box of bot `at`, after the text that was there `before`.
+pub struct Voice { pub at: u64, pub pid: u64, pub before: str, pub heard: str = ""
+    /// It is an order to carry out after a pause, not text to go on with.
+    pub command: bool = false
+}
 
 fn voice_file() -> str needs { std.sys.Env } { "${support()}/voice" }
 
 /// Starts the helper that listens, which writes what it hears to a file.
-pub fn listen(mut s: State, at: u64, before: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn listen(mut s: State, at: u64, before: str, command: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     std.sys.Fs.make_dir_all(support()) catch { _ => {} }
     std.sys.Fs.remove(voice_file()) catch { _ => {} }
-    let pid = start("${here()}/voice", [voice_file(), "${std.sys.Process.pid()}"], "음성 입력") catch { Trouble { text } => { s.notice = text; return } }
-    s.voice = .Some(Voice { at, pid, before: if before.trim().is_empty() { "" } else { "${before.trim_end()} " } })
+    let pid = start("${here()}/voice", [voice_file(), "${std.sys.Process.pid()}"], "음성 입력") catch { Trouble { text } => { say_to(mut s, at, text); return } }
+    s.voice = .Some(Voice { at, pid, before: if before.trim().is_empty() { "" } else { "${before.trim_end()} " }, command })
 }
 
 /// Stops listening; the text heard so far stays in the box.
@@ -59,32 +64,60 @@ pub fn hear(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs } {
         say_to(mut s, at, heard.replace("!", ""))
         return true
     }
-    let now = Voice { at: voice.at, pid: voice.pid, before: voice.before.clone(), heard }
+    let now = Voice { at: voice.at, pid: voice.pid, before: voice.before.clone(), heard, command: voice.command }
     set_ask(mut s, now.at, "${now.before}${now.heard}")
     s.voice = .Some(move now)
     true
 }
 
-/// Shows `text` above input box `at`.
+/// How long a pause ends an order.
+const PAUSE_NS: u64 = 1_500_000_000
+
+/// What spoken words ask of the app itself; `.None` when they are for the bot.
+/// Nothing said here ever allows a program to run or changes the vault.
+fn order_of(at: u64, heard: str) -> Option<Msg> {
+    let words = heard.replace(".", "").replace("?", "").replace("!", "").replace(",", "").replace(" ", "")
+    for end in ["시작", "줘", "해"] { if words.ends_with(end) { words = words[0..words.len() - end.len()].clone() } }
+    if words == "중지" || words == "멈춰" || words == "그만" { return .Some(.StopBot(at)) }
+    if words == "취소" { return .Some(.ClearAsk(at)) }
+    if words == "자료정리" { return .Some(.GiveBot { at, task: INGEST }) }
+    if words == "위키점검" { return .Some(.GiveBot { at, task: LINT }) }
+    .None
+}
+
+/// Carries out an order once its speaker has paused.
+pub fn obey(mut s: State, now: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(voice) = s.voice else { return false }
+    if !voice.command || voice.heard.trim().is_empty() || now < s.heard_at + PAUSE_NS { return false }
+    let at = voice.at
+    let before = voice.before.clone()
+    let order = order_of(at, voice.heard)
+    hush(mut s)
+    if move order is .Some(msg) {
+        // The order itself is no text for the bot.
+        set_ask(mut s, at, before)
+        bot_step(mut s, msg)
+    } else { bot_step(mut s, .SendBot(at)) }
+    true
+}
+
+/// Shows `text` in the window of bot `at`.
 fn say_to(mut s: State, at: u64, text: str) {
-    if at == 0 { s.notice = text.clone(); return }
     for b in mut s.bots { if b.id == at { b.notice = text.clone() } }
 }
 
 fn set_ask(mut s: State, at: u64, text: str) {
-    if at == 0 { s.ask = new_page(mut s.pages, text, 1); return }
     for b in mut s.bots { if b.id == at { b.ask = new_page(mut s.pages, text, b.window) } }
 }
 
 pub fn attach(mut s: State, at: u64, files: [str]) {
-    if at == 0 { for f in files { if !s.files.contains(f) { s.files.push(f.clone()) } }; return }
     for b in mut s.bots { if b.id == at { for f in files { if !b.files.contains(f) { b.files.push(f.clone()) } } } }
 }
 
 // ---- drawing ----
 
-fn draw_page(mut v: ui.View<Msg>, key: str, label: str, p: Option<Page>, low: f32, width: f32, send: (move ui.EditorChange) -> Msg) {
-    let t = theme()
+fn draw_page(mut v: ui.View<Msg>, dark: bool, key: str, label: str, p: Option<Page>, low: f32, width: f32, send: (move ui.EditorChange) -> Msg) {
+    let t = theme(dark)
     let .Some(page) = p else { return }
     let paper = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)), radius: 6.0, pad: ui.Insets.all(10.0) })
     // Grows with the text, but is never too small to aim at.
@@ -92,20 +125,91 @@ fn draw_page(mut v: ui.View<Msg>, key: str, label: str, p: Option<Page>, low: f3
     v.editor(key, label, page.doc, page.pane, ui.EditorSpec { w: .Fixed { pt: width }, h: if short { .Fixed { pt: low } } else { .Hug }, style: paper }, send)
 }
 
-fn draw_ask(s: State, mut v: ui.View<Msg>, at: u64, p: Option<Page>, files: [str], width: f32, go: str, move msg: Msg) {
-    draw_page(mut v, "ask", "할 일이나 질문", p, 100.0, width, |move change| .AskEdit { at, change: move change })
-    for i in 0..files.len() {
-        let parts = slashed(files[i]).split("/")
-        v.row("file${i}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.label("첨부: ${parts[parts.len() - 1]}")
-            press(mut v, "drop", "빼기", .DropFile { at, i })
+/// A round button that shows only a symbol, `label` being what it is called.
+fn symbol_button(mut v: ui.View<Msg>, dark: bool, key: str, label: str, symbol: str, ink: ui.Color, bg: ui.Color, move msg: Msg) {
+    let t = theme(dark)
+    v.stack(key, ui.Box { w: .Fixed { pt: KNOB }, h: .Fixed { pt: KNOB } }) { mut v =>
+        v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { radius: KNOB / 2.0, pad: ui.Insets.zero(), bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, t.text, 0.16)) }), move msg)
+        v.describe_label(label)
+        v.col("over", ui.Box { h: .Fill, pad: ui.Insets.all((KNOB - 18.0) / 2.0) }) { mut v =>
+            v.decorative()
+            v.icon_styled("icon", symbol, ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec { tint: .Color { color: ink } }, ui.StyleId.none())
         }
     }
-    let live = if s.voice is .Some(voice) { voice.at == at } else { false }
-    v.row("go", ui.Box { gap: 8.0 }) { mut v =>
-        press(mut v, "send", go, move msg)
-        press(mut v, "files", "파일 첨부", .AddFiles(at))
-        // shortcut: no speech on Windows, whose own recognizer for apps has no Korean; add a helper when it does
-        if !on_windows() { press(mut v, "voice", if live { "듣는 중 · 멈추기" } else { "음성 입력" }, .Listen(at)) }
+}
+
+const KNOB: f32 = 34.0
+
+/// What the empty box says: how to queue while the bot works, or else what the user may want next.
+fn hint(b: Bot) -> str {
+    if b.job.running { return "${if on_windows() { "Ctrl+Enter" } else { "⌘⏎" }} 키를 눌러 대기열에 추가하세요" }
+    let g = ghost(b)
+    if g.is_empty() { "할 일이나 질문을 적으세요" } else { "$g  ⇥ Tab" }
+}
+
+/// What the user may want to ask next, in their words; empty when there is nothing to suggest.
+fn ghost(b: Bot) -> str {
+    if b.job.running { return "" }
+    if !b.next.is_empty() || !b.chat.is_empty() || b.room || b.root.is_empty() { return b.next.clone() }
+    "이 위키에 무엇이 있는지 간단히 알려줘"
+}
+
+/// The box at the foot of a bot's window. Enter sends, and Shift+Enter starts a new line.
+fn draw_ask(s: State, mut v: ui.View<Msg>, b: Bot, width: f32) {
+    let t = theme(s.setup.dark)
+    let at = b.id
+    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: small })
+    let link = v.style(ui.Style { color: .Some(t.muted), font: small, radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) })
+    for i in 0..b.queue.len() {
+        v.row("queued$i", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            v.text("text", cut(mut v, "대기 ${i + 1}: ${b.queue[i].text}", small, width - 140.0), muted)
+            if !b.job.running { v.button_styled("now", "지금 보내기", link, .SendQueued { at, i }) }
+            v.button_styled("drop", "빼기", link, .DropQueued { at, i })
+        }
+    }
+    let paper = t.bg
+    // It talks into this bot: for the box, or as a command.
+    let (live, orders) = if s.voice is .Some(voice) && voice.at == at { (!voice.command, voice.command) } else { (false, false) }
+    v.col("box", ui.Box { w: .Fixed { pt: width }, gap: 2.0, pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(paper), radius: 25.0, border_w: 1.0, border: .Some(ui.Color.over_srgb(t.bg, t.text, 0.16)), shadow_blur: 12.0, shadow_dy: 2.0, shadow_alpha: 0.08 }) }) { mut v =>
+        for i in 0..b.files.len() {
+            let parts = slashed(b.files[i]).split("/")
+            v.row("file${i}", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                v.text("name", cut(mut v, "첨부: ${parts[parts.len() - 1]}", small, width - 110.0), muted)
+                v.button_styled("drop", "빼기", link, .DropFile { at, i })
+            }
+        }
+        v.row("line", ui.Box { gap: 4.0, align: .End }) { mut v =>
+            symbol_button(mut v, s.setup.dark, "files", "파일 첨부", "plus", t.text, paper, .AddFiles(at))
+            // shortcut: no speech on Windows, whose own recognizer for apps has no Korean; add a helper when it does
+            let knobs: f32 = if on_windows() { 2.0 } else { 4.0 }
+            let room = width - 16.0 - knobs * (KNOB + 4.0)
+            if b.ask is .Some(page) {
+                let plain = v.style(ui.Style { bg: .Some(paper), pad: ui.Insets.xy(6.0, 8.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+                // Grows with the text up to a point, and then scrolls.
+                let short = page.doc.line_count() < 8 && page.doc.len() < 600
+                let empty = page.doc.is_empty()
+                v.editor("ask", if empty { cut(mut v, hint(b), ui.Font.sized(14.0, ui.FACE_REGULAR), room - 16.0) } else { "할 일이나 질문" }, page.doc, page.pane, ui.EditorSpec { w: .Fixed { pt: room }, h: if short { .Hug } else { .Fixed { pt: 160.0 } }, style: plain }, |move change| .AskEdit { at, change: move change })
+                v.on_key(.Enter, ui.Mods {}, .SendBot(at))
+                v.on_key(.Enter, if on_windows() { ui.Mods { ctrl: true } } else { ui.Mods { cmd: true } }, .SendBot(at))
+                if empty && !ghost(b).is_empty() { v.on_key(.Tab, ui.Mods {}, .TakeGhost(at)) }
+            }
+            if !on_windows() {
+                symbol_button(mut v, s.setup.dark, "orders", if orders { "음성 명령 멈추기" } else { "음성 명령" }, "waveform", if orders { t.bg } else { t.text }, if orders { busy_ink(s.setup.dark) } else { paper }, .Command(at))
+                symbol_button(mut v, s.setup.dark, "voice", if live { "음성 입력 멈추기" } else { "음성 입력" }, "mic", if live { t.bg } else { t.text }, if live { busy_ink(s.setup.dark) } else { paper }, .Listen(at))
+            }
+            if b.job.running { symbol_button(mut v, s.setup.dark, "stop", "중지", "stop.fill", t.text, paper, .StopBot(at)) } else { symbol_button(mut v, s.setup.dark, "send", "보내기", "arrow.up", t.bg, t.text, .SendBot(at)) }
+        }
+    }
+    v.row("go", ui.Box { min_h: 21.0, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        if orders {
+            v.text("how", "말하고 잠시 멈추면 보냅니다. 중지, 취소, 자료 정리, 위키 점검은 바로 합니다.", muted)
+        } else if !b.room {
+            v.text("ai", ai_name(b.ai), muted)
+            if !b.root.is_empty() && !b.job.running {
+                v.button_styled("ingest", "자료 정리 시작", link, .GiveBot { at, task: INGEST })
+                v.button_styled("lint", "위키 점검 시작", link, .GiveBot { at, task: LINT })
+            }
+        }
     }
 }

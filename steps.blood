@@ -1,0 +1,189 @@
+/// What an AI thinks and does on the way to its answer: read from what the programs and APIs report,
+/// kept with the conversation, and shown in the bot's window.
+namespace vault_viewer
+
+/// `kind`: L a line from the app, T a thought, M something it said on the way, C a tool it used, R what came back.
+pub struct Step { pub kind: str, pub text: str }
+
+/// In bytes; longer ones are cut, in the file and so on the screen.
+const STEP_MOST: u64 = 4_000
+const RESULT_MOST: u64 = 400
+
+fn cut_to(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}…" } }
+
+fn make_step(kind: str, text: str) -> Step { Step { kind: kind.clone(), text: cut_to(text.trim().replace(MARK, ""), if kind == "R" { RESULT_MOST } else { STEP_MOST }) } }
+
+/// Adds to what the worker of `job` has done so far.
+fn note_steps(job: str, steps: [Step]) needs { std.sys.Fs } {
+    if steps.len() == 0 { return }
+    let all = std.sys.Fs.read_text("$job/log") ?? ""
+    for s in steps { if !s.text.is_empty() { all = "$all$MARK${s.kind}${s.text}" } }
+    std.sys.write_text("$job/log", all) catch { _ => {} }
+}
+
+fn read_steps(log: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for part in log.split(MARK) { if part.len() > 1 { out.push(Step { kind: part[0..1].clone(), text: part[1..part.len()].clone() }) } }
+    out
+}
+
+/// A tool and the one thing about its input that says most.
+fn call_text(name: str, input: std.json.Value) -> str {
+    for key in ["file_path", "path", "command", "pattern", "query", "url"] {
+        let what = field(input, key)
+        if !what.is_empty() { return "$name($what)" }
+    }
+    let rest = input.encode()
+    if rest == "{}" { name.clone() } else { "$name(${cut_to(rest, 200)})" }
+}
+
+/// The steps in the content of one of Claude's messages, or of what a tool gave back to it.
+fn block_steps(content: std.json.Value) -> Vec<Step> {
+    let out: Vec<Step> = []
+    if content.as_str() is .Some(text) { return [make_step("R", text)] }
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        let kind = field(b, "type")
+        if kind == "thinking" { out.push(make_step("T", field(b, "thinking"))) }
+        if kind == "text" { out.push(make_step("M", field(b, "text"))) }
+        if kind == "tool_use" || kind == "server_tool_use" { out.push(make_step("C", call_text(field(b, "name"), b.get_view("input") ?? b))) }
+        if kind == "tool_result" && b.get_view("content") is .Some(got) { for s in block_steps(got) { out.push(make_step("R", s.text)) } }
+    }
+    out
+}
+
+/// The steps in a reply of an API. The last words of a finished one are its answer, not a step.
+fn reply_steps(claude: bool, reply: std.json.Value) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let over = false
+    if claude {
+        let .Some(content) = reply.get_view("content") else { return out }
+        over = field(reply, "stop_reason") != "tool_use"
+        out = block_steps(content)
+    } else {
+        let .Some(choices) = reply.get_view("choices") else { return out }
+        let .Some(choice) = choices.at_view(0) else { return out }
+        let .Some(m) = choice.get_view("message") else { return out }
+        // Services name it differently, and many leave it out.
+        let thought = field(m, "reasoning_content")
+        out.push(make_step("T", if thought.is_empty() { field(m, "reasoning") } else { thought }))
+        out.push(make_step("M", field(m, "content")))
+        over = true
+        if m.get_view("tool_calls") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(call) = list.at_view(i) else { continue }
+                let .Some(f) = call.get_view("function") else { continue }
+                over = false
+                out.push(make_step("C", call_text(field(f, "name"), std.json.Value.parse(field(f, "arguments")) ?? std.json.Value.Null)))
+            }
+        }
+    }
+    let kept: Vec<Step> = []
+    for s in out { if !(over && s.kind == "M") { kept.push(Step { kind: s.kind.clone(), text: s.text.clone() }) } }
+    kept
+}
+
+/// What a program has told so far. `last` may turn out to be the answer, so it waits to be a step.
+struct Told { answer: str = "", last: str = "", plain: str = "" }
+
+/// Takes in one line of what Claude Code or Codex prints, and returns the steps in it.
+fn take_line(ai: u64, mut t: Told, line: str) -> Vec<Step> {
+    let found: Vec<Step> = []
+    let v = std.json.Value.parse(line) catch { _ => { t.plain = tail("${t.plain}$line\n", STEP_MOST); return found } }
+    let kind = field(v, "type")
+    if ai == CLAUDE {
+        if kind == "result" {
+            t.answer = field(v, "result")
+            return found
+        }
+        if kind != "assistant" && kind != "user" { return found }
+        let .Some(m) = v.get_view("message") else { return found }
+        let .Some(content) = m.get_view("content") else { return found }
+        found = block_steps(content)
+    } else {
+        let why = if kind == "turn.failed" && v.get_view("error") is .Some(e) { field(e, "message") } else if kind == "error" { field(v, "message") } else { "" }
+        if !why.is_empty() { t.plain = tail("${t.plain}$why\n", STEP_MOST) }
+        let .Some(item) = v.get_view("item") else { return found }
+        let what = field(item, "type")
+        let ended = kind == "item.completed"
+        if kind == "item.started" {
+            if what == "command_execution" { found.push(make_step("C", "$$ ${field(item, "command")}")) }
+            if what == "mcp_tool_call" { found.push(make_step("C", "${field(item, "server")}.${field(item, "tool")}")) }
+        }
+        if ended {
+            if what == "reasoning" { found.push(make_step("T", field(item, "text"))) }
+            if what == "agent_message" { found.push(make_step("M", field(item, "text"))) }
+            if what == "command_execution" { found.push(make_step("R", field(item, "aggregated_output"))) }
+            if what == "web_search" { found.push(make_step("C", call_text("WebSearch", item))) }
+            if what == "file_change" && item.get_view("changes") is .Some(list) {
+                for i in 0..list.len() { if list.at_view(i) is .Some(one) { found.push(make_step("C", call_text("Edit", one))) } }
+            }
+        }
+    }
+    let out: Vec<Step> = []
+    for s in found {
+        if s.text.is_empty() { continue }
+        if !t.last.is_empty() { out.push(make_step("M", t.last)) }
+        t.last = ""
+        if s.kind == "M" { t.last = s.text.clone() } else { out.push(Step { kind: s.kind.clone(), text: s.text.clone() }) }
+    }
+    out
+}
+
+/// Runs `c`, writing down its steps as they come, and returns its answer.
+fn follow(ai: u64, c: std.sys.Command, job: str, dir: str, prompt: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let what = ai_name(ai)
+    let t = Told {}
+    let out = try {
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        // One that ends before reading it all has said why.
+        std.sys.IoChild.write_all(mut child, std.bytes.of_str(prompt)) catch { _ => {} }
+        std.sys.IoChild.close_stdin(mut child)
+        let buf = std.bytes.Bytes.with_capacity(65_536)
+        loop {
+            let n = std.sys.IoChild.read_stdout_some(mut child, mut buf) catch { e => { std.sys.IoChild.abort(move child); fail e } }
+            // The last line may come without an end.
+            if n == 0 && buf.len() > 0 { buf.push_byte('\n') }
+            let end = buf.len()
+            while end > 0 && buf.view_of()[end - 1] != '\n' { end -= 1 }
+            if end > 0 {
+                let steps: Vec<Step> = []
+                for line in std.text.from_utf8_lossy(buf.view_of()[0..end]).split("\n") {
+                    if line.trim().is_empty() { continue }
+                    for s in take_line(ai, mut t, line) { steps.push(make_step(s.kind, s.text.replace("$dir/", ""))) }
+                }
+                note_steps(job, steps)
+                buf.consume(end)
+            }
+            if n == 0 { break }
+        }
+        std.sys.IoChild.close(move child)?
+    } catch { e => fail if e.kind is .TimedOut { Trouble { text: "$what: 시간이 너무 오래 걸려 멈췄습니다." } } else { not_started(e, what) } }
+    // The events themselves tell the user nothing.
+    out.stdout = if t.answer.is_empty() { if t.plain.is_empty() { t.last.clone() } else { t.plain.clone() } } else { t.answer.clone() }
+    judge(out, what)?
+}
+
+// ---- drawing ----
+
+const STEPS_MOST: u64 = 200
+
+fn draw_steps(log: str, key: str, mut v: ui.View<Msg>, dark: bool, width: f32) {
+    let t = theme(dark)
+    let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+    let thought = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let call = v.style(ui.Style { color: .Some(t.accent), font: mono })
+    let back = v.style(ui.Style { color: .Some(t.muted), font: mono })
+    let said = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let all = read_steps(log)
+    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 6.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        // shortcut: shows the last 200 steps of a turn, page them when turns get longer
+        let from = all.len() - std.num.min<u64>(all.len(), STEPS_MOST)
+        if from > 0 { v.text("more", "앞의 $from단계는 줄였습니다.", thought) }
+        for i in from..all.len() {
+            let s = all[i]
+            let (style, text) = if s.kind == "T" { (thought, "생각: ${s.text}") } else if s.kind == "C" { (call, "● ${s.text}") } else if s.kind == "R" { (back, "└ ${s.text}") } else if s.kind == "M" { (said, s.text.clone()) } else { (thought, "· ${s.text}") }
+            v.text_box("step$i", text, .Fixed { pt: width - 12.0 }, .Hug, style)
+        }
+    }
+}

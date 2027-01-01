@@ -1,0 +1,45 @@
+namespace vault_viewer
+
+test "sessions count for the folder they were opened in, while they last" {
+    provide { std.sys.Host } {
+        let top = "${slashed(std.sys.Env.var(if on_windows() { "TEMP" } else { "TMPDIR" }) ?? "/tmp")}/vault-viewer-watch-${std.sys.Process.pid()}"
+        put("$top/위키/A.md", "a")?
+        put("$top/other/A.md", "a")?
+        let me = std.sys.Process.pid()
+        provide { std.sys.Env.Test } {
+            for name in ["HOME", "USERPROFILE"] { std.sys.Env.Test.set(name, top) }
+            let at = "$top/.claude/sessions/$me.json"
+            put(at, "{\"cwd\":${quote("$top/other")},\"status\":\"busy\"}")?
+            assert claude_in("$top/위키") is .None
+            // Written with a detour: still the same folder.
+            put(at, "{\"cwd\":${quote("$top/other/../위키")},\"status\":\"idle\"}")?
+            assert claude_in("$top/위키") is .Some(a) && !a
+            put(at, "{\"cwd\":${quote("$top/위키")},\"status\":\"busy\"}")?
+            assert claude_in("$top/위키") is .Some(b) && b
+            std.sys.Fs.rename(at, "$top/.claude/sessions/4194399.json")?
+            assert claude_in("$top/위키") is .None
+
+            let line = "{\"type\":\"session_meta\",\"payload\":{\"base\":\"${"가".repeat(50_000)}\",\"cwd\":${quote("$top/위키")}}}"
+            put("$top/.codex/sessions/2027/01/01/rollout-x.jsonl", "$line\nnot json\n")?
+            let now = std.sys.Clock.wall().ns
+            assert codex_in("$top/위키", now) is .Some(c) && c && codex_in("$top/other", now) is .None
+            assert codex_in("$top/위키", now + FRESH_NS + 1_000_000_000) is .Some(d) && !d
+            assert codex_in("$top/위키", now + DAY_NS + 1_000_000_000) is .None
+
+            let app = if on_windows() { "AppData/Roaming" } else { "Library/Application Support" }
+            put("$top/$app/Cursor/molten/sidebar-state.json", "{\"workspaces\":[{\"path\":${quote("$top/위키")},\"lastUsedAtMs\":${now / 1_000_000}}]}")?
+            assert grok_in("$top/위키", now) is .Some(g) && g && grok_in("$top/other", now) is .None
+            assert grok_in("$top/위키", now + DAY_NS) is .Some(h) && !h
+
+            if !on_windows() {
+                let uri = ""
+                std.enc.push_percent(mut uri, "$top/위키", .Path)
+                assert uri.contains("%EC")
+                let rows = "[\"file:///nowhere\",\"file://$uri\"]\t${now / 1_000_000_000}\nbroken\n"
+                assert talks_in(rows, "$top/위키", now) is .Some(k) && k && talks_in(rows, "$top/other", now) is .None
+                assert talks_in(rows, "$top/위키", now + DAY_NS) is .Some(m) && !m
+            }
+        }
+        std.sys.Fs.remove_tree(top)?
+    }
+}

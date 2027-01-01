@@ -1,0 +1,80 @@
+namespace vault_viewer
+
+fn told_by(ai: u64, lines: [str]) -> (str, Told) {
+    let t = Told {}
+    let out = ""
+    for line in lines { for s in take_line(ai, mut t, line) { out = "$out${s.kind}:${s.text}|" } }
+    (out, t)
+}
+
+test "Claude Code's thoughts, tools and words become steps, and the last words the answer" {
+    let (steps, t) = told_by(CLAUDE, [
+        "{\"type\":\"system\",\"subtype\":\"thinking_tokens\",\"estimated_tokens\":2}"
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"먼저 읽자\",\"signature\":\"x\"}]}}"
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"읽어 보겠습니다\"}]}}"
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.md\"}}]}}"
+        "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"내용\"}]}}"
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"},{\"type\":\"text\",\"text\":\"답\"}]}}"
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"답\"}"
+    ])
+    assert steps == "T:먼저 읽자|M:읽어 보겠습니다|C:Read(a.md)|R:내용|" && t.answer == "답" && t.plain.is_empty()
+}
+
+test "Codex's events become steps, and its errors are told" {
+    let (steps, t) = told_by(CODEX, [
+        "{\"type\":\"turn.started\"}"
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"생각\"}}"
+        "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"cat a\",\"aggregated_output\":\"\"}}"
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"cat a\",\"aggregated_output\":\"내용\\n\"}}"
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\",\"changes\":[{\"path\":\"b.md\",\"kind\":\"update\"}]}}"
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"끝\"}}"
+        "{\"type\":\"turn.failed\",\"error\":{\"message\":\"한도\"}}"
+        "not json"
+    ])
+    assert steps == "T:생각|C:$$ cat a|R:내용|C:Edit(b.md)|" && t.last == "끝" && t.plain == "한도\nnot json\n"
+}
+
+fn kinds(claude: bool, text: str) -> str {
+    let out = ""
+    for s in reply_steps(claude, std.json.Value.parse(text) ?? std.json.Value.Null) { if !s.text.is_empty() { out = "$out${s.kind}" } }
+    out
+}
+
+test "an API's thoughts are shown, and its answer is not shown twice" {
+    assert kinds(true, "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"음\"},{\"type\":\"text\",\"text\":\"답\"}]}") == "T"
+    assert kinds(true, "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"text\",\"text\":\"보자\"},{\"type\":\"tool_use\",\"name\":\"list_files\",\"input\":{}}]}") == "MC"
+    assert kinds(false, "{\"choices\":[{\"message\":{\"reasoning_content\":\"음\",\"content\":\"답\"}}]}") == "T"
+    assert kinds(false, "{\"choices\":[{\"message\":{\"content\":\"보자\",\"tool_calls\":[{\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}]}") == "MC"
+}
+
+test "the steps of an earlier request stay with it, and show when unfolded" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let dir = bot_dir(make_bot("")?)
+        put("$dir/task", "첫째")?
+        put("$dir/done", "")?
+        add_talk(dir, "U", "첫째")?
+        add_talk(dir, "B", "네")?
+        note_steps(dir, [make_step("T", "깊은 생각"), make_step("C", "Read(a)")])
+        // What starts a worker fails here, after the steps have been put away.
+        start_bot(1, "둘째", []) catch { _ => {} }
+        assert std.sys.Fs.exists("$dir/steps/0")?
+        say(dir, "일하는 중")
+        let s = State {}
+        let b = load_bot(1)
+        b.window = 1
+        mount_bot(mut b, mut s.pages)
+        s.bots.push(move b)
+        assert s.bots[0].kept == [0]
+        bot_step(mut s, .ShowSteps { at: 1, i: 0 })
+        assert (s.bots[0].unfolded.get(0) ?? "").contains("깊은 생각")
+        let w = ui.Scene.open<Msg>(1024, 700.0, 900.0)
+        let sh = ui.FakeShell {}
+        for _ in 0..2 {
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, |s: State, mut v: ui.View<Msg>| draw_bot_window(s, 1, mut v))
+            bot_step(mut s, .TuneBot(1))
+        }
+        bot_step(mut s, .ShowSteps { at: 1, i: 0 })
+        assert s.bots[0].unfolded.len() == 0
+    }
+}

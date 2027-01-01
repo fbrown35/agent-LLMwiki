@@ -64,7 +64,7 @@ fn win_find(name: str, path: str) -> str needs { std.sys.Fs } {
     name.clone()
 }
 
-fn win_runs(pid: u64) -> bool needs { std.sys.Process } {
+fn runs(pid: u64) -> bool needs { std.sys.Process } {
     try { std.sys.Process.kill(pid, 0)?; true } catch { _ => false }
 }
 

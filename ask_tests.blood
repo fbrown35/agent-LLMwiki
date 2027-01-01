@@ -1,0 +1,49 @@
+namespace vault_viewer
+
+test "spoken words are an order to the app only when they are nothing else" {
+    assert order_of(1, "중지해 줘.") is .Some(.StopBot(_)) && order_of(1, "멈춰") is .Some(.StopBot(_))
+    assert order_of(1, "취소") is .Some(.ClearAsk(_)) && order_of(1, "위키 점검해줘") is .Some(.GiveBot { .. })
+    assert order_of(1, "중지된 사업을 정리해 줘") is .None && order_of(1, "허락") is .None && order_of(1, "") is .None
+}
+
+test "what to ask next is taken out of the answer" {
+    let answer = "다 했습니다.\n\n<next>표로도 만들어줘</next>"
+    assert take_next(mut answer) == "표로도 만들어줘" && answer == "다 했습니다."
+    assert take_next(mut answer) == "" && answer == "다 했습니다."
+    let open = "끝\n<next>잘린 글"
+    assert take_next(mut open) == "잘린 글" && open == "끝"
+}
+
+test "messages wait while the bot works, and are kept" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let dir = bot_dir(make_bot("")?)
+        let s = State {}
+        let b = load_bot(1)
+        b.window = 1
+        b.job.running = true
+        b.next = "이어서 해줘"
+        mount_bot(mut b, mut s.pages)
+        assert ghost(b).is_empty()
+        for text in ["첫째", "둘째\n줄"] { assert hand(mut b, text, ["/a b.md"]) }
+        assert b.queue.len() == 2 && !send_next(mut b)
+        let back = read_queue(dir)
+        assert back.len() == 2 && back[1].text == "둘째\n줄" && back[1].files == ["/a b.md"]
+        b.files = ["/표.md"]
+        s.bots.push(move b)
+        let w = ui.Scene.open<Msg>(1024, 700.0, 900.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, |s: State, mut v: ui.View<Msg>| draw_bot_window(s, 1, mut v))
+        bot_step(mut s, .DropQueued { at: 1, i: 0 })
+        assert read_queue(dir).len() == 1
+        // One that went wrong leaves the rest to the user.
+        s.bots[0].job.running = false
+        s.bots[0].job.problem = "멈춤"
+        assert !send_next(mut s.bots[0])
+        // The file to send along is not there, so the message stays.
+        s.bots[0].job.problem = ""
+        assert send_next(mut s.bots[0]) && s.bots[0].stuck && s.bots[0].queue.len() == 1 && !send_next(mut s.bots[0])
+        bot_step(mut s, .TakeGhost(1))
+        assert page_text(s.bots[0].ask) == "이어서 해줘"
+    }
+}

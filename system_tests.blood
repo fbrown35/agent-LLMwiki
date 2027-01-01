@@ -44,11 +44,11 @@ test "a program started by itself goes on until it is stopped" {
         } else {
             start("/bin/sleep", ["60"], "시험") catch { Trouble { text: _ } => { assert false; 0u64 } }
         }
-        assert win_runs(pid)
+        assert runs(pid)
         std.sys.Process.kill(pid, 15) catch { _ => assert false }
         let n: u64 = 0
-        while win_runs(pid) && n < 100 { std.sys.Clock.sleep(std.time.millis(20)); n += 1 }
-        assert !win_runs(pid)
+        while runs(pid) && n < 100 { std.sys.Clock.sleep(std.time.millis(20)); n += 1 }
+        assert !runs(pid)
     }
 }
 

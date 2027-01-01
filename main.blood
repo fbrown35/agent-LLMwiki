@@ -1,11 +1,17 @@
-/// A viewer for a folder of Markdown notes: a list, a note, and a map of the links. Only the AI
-/// screen writes to the folder, and only when told to.
+/// A viewer for a folder of Markdown notes: a list, a note, and a map of the links. Only the
+/// AGENTS screen and the bots' windows write to the folder, and only when told to.
 namespace vault_viewer
 
 const SIDE: f32 = 260.0
 const PAD: f32 = 32.0
 
-fn theme() -> ui.Theme { ui.Theme { accent: ui.Color.srgb(150u8, 130u8, 245u8, 1.0), ..ui.Theme.dark() } }
+fn theme(dark: bool) -> ui.Theme {
+    if dark { return ui.Theme { accent: ui.Color.srgb(150u8, 130u8, 245u8, 1.0), ..ui.Theme.dark() } }
+    ui.Theme { accent: ui.Color.srgb(105u8, 80u8, 215u8, 1.0), ..ui.Theme.light() }
+}
+
+/// The color of something at work.
+fn busy_ink(dark: bool) -> ui.Color { if dark { ui.Color.srgb(110u8, 215u8, 140u8, 1.0) } else { ui.Color.srgb(20u8, 125u8, 65u8, 1.0) } }
 
 pub enum Msg {
     Pick
@@ -18,14 +24,9 @@ pub enum Msg {
     Zoom { by: f32, at: Pt, w: f32, h: f32 }
     Fit
     ShowAi
+    Dark(bool)
+    ShowAgents
     Prepare
-    Run(str)
-    Start
-    Stop
-    Accept
-    Discard
-    Shown(u64)
-    Writer(u64)
     Checker(u64)
     ClaudeModel(str)
     Model(str)
@@ -35,24 +36,40 @@ pub enum Msg {
     Refresh
     SoulEdit(ui.EditorChange)
     SaveSoul
-    // An input box: the AI screen's is 0, a bot's has its number.
+    // What follows is for the bot of that number.
     AskEdit { at: u64, change: ui.EditorChange }
     AddFiles(u64)
     DropFile { at: u64, i: u64 }
     Listen(u64)
+    /// Speech that is carried out instead of written down.
+    Command(u64)
+    ClearAsk(u64)
+    /// Puts what the empty box suggests in it.
+    TakeGhost(u64)
+    SendQueued { at: u64, i: u64 }
+    DropQueued { at: u64, i: u64 }
     NewBot
+    NewRoom
+    CopyBot(u64)
+    ShowMemory(u64)
+    BotRoutine { at: u64, act: RoutineAct }
     OpenBot(u64)
     CloseBot(u64)
     DeleteBot(u64)
     BotName { at: u64, name: str }
     BotAi { at: u64, ai: u64 }
     PickIcon(u64)
+    /// Turns between the conversation and the settings.
+    TuneBot(u64)
+    ShowSteps { at: u64, i: u64 }
     BotIcon { at: u64, icon: str }
     PickPicture(u64)
     BotPicture { at: u64, path: str }
     BotCrop { at: u64, act: CropAct }
     BotAbout { at: u64, change: ui.EditorChange }
     SendBot(u64)
+    /// One of the tasks the app has ready.
+    GiveBot { at: u64, task: str }
     StopBot(u64)
     BotShown { at: u64, i: u64 }
     BotAccept(u64)
@@ -90,24 +107,24 @@ pub struct State {
     pub keep: bool = false
     /// Until `run` has moved the window's scroll view to `scroll`.
     pub unplaced: bool = true
-    /// The AI screen covers the note or the map.
+    /// The connections to AIs cover the note or the map.
     pub ai: bool = false
+    /// So do the settings of the bots.
+    pub agents: bool = false
     pub ready: bool = false
     pub setup: Setup = Setup {}
     /// A line for each AI, as `write_status` left it.
     pub status: str = ""
-    pub ask: Option<Page> = .None
-    /// The files that go with the next task.
-    pub files: Vec<str> = []
+    /// The AI programs outside the app that have this folder open, and whether each is at work.
+    pub users: Vec<(str, bool)> = []
     /// How many editors were made; each needs a name of its own.
     pub pages: u64 = 0
     pub voice: Option<Voice> = .None
+    /// When the last words came.
+    pub heard_at: u64 = 0
     pub bots: Vec<Bot> = []
     /// When the Telegram workers were last looked at.
     pub looked: u64 = 0
-    pub job: Job = Job {}
-    /// The change whose lines are shown.
-    pub shown: u64 = 0
     pub soul: Option<Soul> = .None
     pub notice: str = ""
 }
@@ -269,6 +286,7 @@ pub fn load(mut s: State, root: str) -> bool needs { std.sys.Fs } {
     s.at = place(n, v.edges)
     s.problem = if v.skipped > 0 { "읽지 못한 항목 ${v.skipped}개" } else { "" }
     s.vault = .Some(v)
+    s.users = []
     s.open = 0
     s.scroll = 0.0
     s.scrolls = Vec.filled(n, 0.0)
@@ -284,8 +302,8 @@ fn view_camera(s: State, w: f32, h: f32) -> Camera { s.camera ?? fit(s.at, w, h)
 pub fn update(mut s: State, msg: Msg) {
     match msg {
         .Pick => {}
-        .Open(i) => { s.open = i; s.map = false; s.ai = false }
-        .ShowMap(on) => { s.map = on; s.ai = false }
+        .Open(i) => { s.open = i; s.map = false; s.ai = false; s.agents = false }
+        .ShowMap(on) => { s.map = on; s.ai = false; s.agents = false }
         .Press(p) => { s.grab = .Some(p); s.dragged = false }
         .Drag { to, w, h } => {
             let .Some(from) = s.grab else { return }
@@ -312,52 +330,55 @@ pub fn update(mut s: State, msg: Msg) {
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = theme()
+    let t = theme(s.setup.dark)
     v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
         draw_side(s, mut v)
         match s.vault {
             .None => draw_welcome(s, mut v)
-            .Some(vault) => if s.ai { draw_desk(s, mut v) } else if s.map { draw_map(s, vault, mut v) } else { draw_note(s, vault, mut v) }
+            .Some(vault) => if s.agents { draw_agents(s, mut v) } else if s.ai { draw_desk(s, mut v) } else if s.map { draw_map(s, vault, mut v) } else { draw_note(s, vault, mut v) }
         }
     }
 }
 
 fn draw_side(s: State, mut v: ui.View<Msg>) {
-    let t = theme()
+    let t = theme(s.setup.dark)
     // The close, minimize and zoom buttons sit over the top left corner.
     let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: 12.0, top: 36.0, right: 12.0, bottom: 12.0 } })
     let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let lively = v.style(ui.Style { color: .Some(busy_ink(s.setup.dark)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     let item = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)) }
     let plain = v.style(item)
     let chosen = v.style(item.with_bg(ui.Color.over_srgb(t.surface, t.accent, 0.35)))
     v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 8.0, style: side }) { mut v =>
-        v.button("pick", "vault 폴더 열기", .Pick)
+        v.row("top", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("pick", "폴더 열기", .Pick)
+            if s.setup.dark { v.button("light", "라이트 모드", .Dark(false)) } else { v.button("dark", "다크 모드", .Dark(true)) }
+        }
         if s.vault is .Some(vault) {
             v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
                 v.button("note", "노트", .ShowMap(false))
                 v.button("map", "그래프", .ShowMap(true))
                 v.button("ai", "AI", .ShowAi)
-                if s.map && !s.ai { v.button("fit", "전체 보기", .Fit) }
+                if s.map && !s.ai && !s.agents { v.button("fit", "전체 보기", .Fit) }
             }
             v.text("count", "${base_name(vault.root)} · 노트 ${vault.notes.len()} · 연결 ${vault.edges.len()}", muted)
             if !s.problem.is_empty() { v.text("problem", s.problem, muted) }
-            v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-                for i in 0..vault.notes.len() {
-                    v.row_ix(i, ui.Box { style: if i == s.open { chosen } else { plain } }) { mut v =>
-                        v.on_click(.Open(i))
-                        v.label(vault.notes[i].path)
-                    }
-                }
+            v.row("agents", ui.Box { style: if s.agents { chosen } else { plain } }) { mut v =>
+                v.on_click(.ShowAgents)
+                v.label("AGENTS")
             }
-        } else {
-            v.col("gap", ui.Box { h: .Fill }) { _ => }
+            for i in 0..s.users.len() {
+                let (who, busy) = s.users[i]
+                v.text("user${i}", if busy { "● $who 사용 중" } else { "○ $who 연결됨" }, if busy { lively } else { muted })
+            }
         }
+        v.col("gap", ui.Box { h: .Fill }) { _ => }
         draw_bot_states(s, mut v, SIDE - 24.0)
     }
 }
 
 fn draw_welcome(s: State, mut v: ui.View<Msg>) {
-    let t = theme()
+    let t = theme(s.setup.dark)
     v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
         v.label("LLM wiki 폴더를 열면 노트와 그래프가 보입니다.")
         if !s.problem.is_empty() { v.text("problem", s.problem, v.style(ui.Style { color: .Some(t.muted) })) }
@@ -428,8 +449,8 @@ fn wrap(mut v: ui.View<Msg>, segs: [Seg], size: f32, heavy: bool, width: f32) ->
     lines
 }
 
-fn draw_segs(mut v: ui.View<Msg>, key: str, segs: [Seg], size: f32, heavy: bool, width: f32) {
-    let t = theme()
+fn draw_segs(mut v: ui.View<Msg>, dark: bool, key: str, segs: [Seg], size: f32, heavy: bool, width: f32) {
+    let t = theme(dark)
     let lines = wrap(mut v, segs, size, heavy, width)
     v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 5.0 }) { mut v =>
         for i in 0..lines.len() {
@@ -458,7 +479,7 @@ fn draw_segs(mut v: ui.View<Msg>, key: str, segs: [Seg], size: f32, heavy: bool,
 fn note_key(vault: Vault, i: u64) -> str { "${vault.root}/${vault.notes[i].path}" }
 
 fn draw_note(s: State, vault: Vault, mut v: ui.View<Msg>) {
-    let t = theme()
+    let t = theme(s.setup.dark)
     let width = std.f32.min(std.f32.max(v.width() - SIDE - PAD * 2.0, 200.0), 760.0)
     if s.open >= vault.notes.len() {
         v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.label("이 폴더에는 .md 노트가 없습니다.") }
@@ -466,7 +487,7 @@ fn draw_note(s: State, vault: Vault, mut v: ui.View<Msg>) {
     }
     let note = vault.notes[s.open]
     v.scroll(note_key(vault, s.open), ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(PAD) }) { mut v =>
-        draw_segs(mut v, "title", [Seg { text: note.name.clone() }], 26.0, true, width)
+        draw_segs(mut v, s.setup.dark, "title", [Seg { text: note.name.clone() }], 26.0, true, width)
         for i in 0..note.pieces.len() {
             let p = note.pieces[i]
             let inset = p.quote.to_f32() * 16.0 + p.indent.to_f32() * 22.0
@@ -477,21 +498,21 @@ fn draw_note(s: State, vault: Vault, mut v: ui.View<Msg>) {
                     v.text_box("mark", if p.quote > 0 && p.marker.is_empty() { "│" } else { p.marker }, .Fixed { pt: 22.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
                 }
                 match p.shape {
-                    .Para => draw_segs(mut v, "p", p.cells[0], 15.0, false, room)
-                    .Heading(level) => draw_segs(mut v, "h", p.cells[0], std.f32.max(26.0 - level.to_f32() * 3.0, 15.0), true, room)
+                    .Para => draw_segs(mut v, s.setup.dark, "p", p.cells[0], 15.0, false, room)
+                    .Heading(level) => draw_segs(mut v, s.setup.dark, "h", p.cells[0], std.f32.max(26.0 - level.to_f32() * 3.0, 15.0), true, room)
                     .Rule => v.rect("rule", ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(t.border) }) })
                     .Code => {
                         let box = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(12.0) })
                         v.col("code", ui.Box { w: .Fixed { pt: room }, style: box }) { mut v =>
                             let mono: Vec<Seg> = []
                             for c in p.cells[0] { mono.push(Seg { text: c.text.clone(), ink: Ink { code: true }, link: c.link }) }
-                            draw_segs(mut v, "c", mono, 13.0, false, room - 24.0)
+                            draw_segs(mut v, s.setup.dark, "c", mono, 13.0, false, room - 24.0)
                         }
                     }
                     .Row { header } => {
                         let each = room / std.num.max<u64>(p.cells.len(), 1).to_f32()
                         for c in 0..p.cells.len() {
-                            draw_segs(mut v, "t${c}", p.cells[c], 14.0, header, std.f32.max(each - 8.0, 24.0))
+                            draw_segs(mut v, s.setup.dark, "t${c}", p.cells[c], 14.0, header, std.f32.max(each - 8.0, 24.0))
                             v.spacer("g${c}", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
                         }
                     }
@@ -504,7 +525,7 @@ fn draw_note(s: State, vault: Vault, mut v: ui.View<Msg>) {
 // ---- map ----
 
 fn draw_map(s: State, vault: Vault, mut v: ui.View<Msg>) {
-    let t = theme()
+    let t = theme(s.setup.dark)
     let w = std.f32.max(v.width() - SIDE, 100.0)
     let h = std.f32.max(v.height(), 100.0)
     let cam = view_camera(s, w, h)
@@ -579,11 +600,13 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             return
         }
         .ShowOut(at) => { ui.desktop.reveal_file("${bot_dir(at)}/space/out") catch { _ => {} }; return }
+        // The memory lies beside it.
+        .ShowMemory(at) => { ui.desktop.reveal_file("${bot_dir(at)}/space/skills") catch { _ => {} }; return }
         .Pick => {}
         _ => { step(mut s, msg); bot_step(mut s, msg); desk_step(mut s, move msg); return }
     }
     let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
-        title: .Some("vault 폴더 열기"), can_choose_files: false, can_choose_directories: true
+        title: .Some("폴더 열기"), can_choose_files: false, can_choose_directories: true
     }) catch { _ => { s.problem = "폴더 선택 창을 열 수 없습니다."; .None } }
     if picked is .Some(dirs) {
         if dirs.len() == 0 { return }
@@ -595,6 +618,8 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys.Proc
 }
 
 const SETTLE_MS: u64 = 500
+/// How often to look who else is at work in the folder.
+const WATCH_MS: u64 = 3000
 
 /// The window as it is now; `.None` in full screen, which is not a size to come back to.
 fn frame_of(sh: ui.Window, w: f32, h: f32) -> Option<Frame> needs { ui.WindowHost } {
@@ -606,6 +631,9 @@ fn frame_of(sh: ui.Window, w: f32, h: f32) -> Option<Frame> needs { ui.WindowHos
 
 /// `ui.app.run`, which keeps the window's place and scroll positions to itself, plus starting from
 /// the saved ones and saving them once they stop changing.
+/// Further down than any conversation goes.
+const FAR: f32 = 1.0e7
+
 fn run(mut s: State) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
@@ -613,6 +641,7 @@ fn run(mut s: State) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
     let windows: u64 = 1
     let clean = true
     let looked: u64 = 0
+    let watched: Option<u64> = .None
     defer { if !clean { r.abort_turn() } }
     // When the unsaved scroll, window or map last changed.
     let moved: Option<u64> = .None
@@ -628,10 +657,10 @@ fn run(mut s: State) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
         let map = s.map
         let camera = s.camera
         r.sh.clear()
-        r.sh.window_with(Win.Main, "Vault Viewer", spec)
+        r.sh.window_with(Win.Main, "Vault Viewer", ui.app.WindowSpec { theme: if s.setup.dark { .Dark } else { .Light }, ..spec })
         for b in s.bots {
             if !b.open { continue }
-            r.sh.window_with(Win.Bot(b.id), b.name, ui.app.WindowSpec.standard(680.0, 760.0))
+            r.sh.window_with(Win.Bot(b.id), b.name, ui.app.WindowSpec { theme: if s.setup.dark { .Dark } else { .Light }, ..ui.app.WindowSpec.standard(680.0, 760.0) })
             r.sh.on_close(.CloseBot(b.id))
         }
         r.reconcile_windows()
@@ -686,6 +715,13 @@ fn run(mut s: State) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
                         if lw.id is .Bot(id) {
+                            for b in mut s.bots {
+                                // New words come into view, unless the user has scrolled up to read.
+                                if b.id == id && b.grown && !b.tuning {
+                                    b.grown = false
+                                    b.follow = lw.session.scene.scroll_of(talk_id()) >= b.bottom - 40.0
+                                }
+                            }
                             draw_bot_window(s, id, mut lw.session.scene.draft)
                         } else {
                             if s.unplaced {
@@ -699,10 +735,26 @@ fn run(mut s: State) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
+                    // The next message can be typed at once.
+                    if msg is .SendBot(at) {
+                        sink.focus(ask_id())
+                        for b in mut s.bots { if b.id == at { b.bottom = 0.0 } }
+                    }
+                    if msg is .TakeGhost(_) | .AddFiles(_) { sink.focus(ask_id()) }
                     on(mut s, move msg)
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { .. } => { pump = .Done }
+            }
+        }
+        // The end is known only once the new words are laid out.
+        for b in mut s.bots {
+            if b.follow && r.find_slot(Win.Bot(b.id)) is .Some(slot) && r.take_slot(slot) is .Some(lw) {
+                let _ = lw.session.scene.set_host_scroll(talk_id(), FAR, .Settled, r.now_ns())
+                let end = lw.session.scene.scroll_of(talk_id())
+                r.restore_slot(slot, move lw)
+                if end < FAR { b.follow = false; b.bottom = end }
+                r.invalidate_all()
             }
         }
         if !s.unplaced && r.window(Win.Main) is .Some(info) {
@@ -737,14 +789,18 @@ fn run(mut s: State) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
             let news = desk_tick(mut s)
             if bots_tick(mut s, r.now_ns()) || news { r.invalidate_all() }
         }
-        if moved is .None { r.set_idle_wait_ms(if is_busy(s) { SETTLE_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS }) }
+        let due = if watched is .Some(at) { r.now_ns() >= at + WATCH_MS * 1_000_000 } else { true }
+        if due && !(s.vault is .None) {
+            watched = .Some(r.now_ns())
+            if watch(mut s) { r.invalidate_all() }
+        }
+        if moved is .None { r.set_idle_wait_ms(if is_busy(s) { SETTLE_MS } else if s.vault is .None { ui.app.DEFAULT_IDLE_WAIT_MS } else { WATCH_MS }) }
         clean = true
     }
     0u8
 }
 
 fn run_worker(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
-    if args[0] == "--work" { work_and_report() }
     if args[0] == "--status" { write_status() }
     let id = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
     if args[0] == "--bot" { bot_work_and_report(id) }
