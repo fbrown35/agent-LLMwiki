@@ -590,6 +590,13 @@ fn note_id(s: State) -> Option<ui.Id> {
 
 fn tell_bot(mut s: State, at: u64, text: str) { for b in mut s.bots { if b.id == at { b.notice = text.clone() } } }
 
+/// What Windows is to add to a name typed without it; the Mac does so by itself.
+fn ending(path: str) -> Vec<str> {
+    let parts = base_name(path).split(".")
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() < 2 || last.is_empty() || last.contains(" ") { [] } else { [last] }
+}
+
 /// Copies a file to where the user chose, and returns what to tell them.
 fn save_made(from: str, to: str) -> str needs { std.sys.Fs } {
     if from == to { return "이미 그곳에 있는 파일입니다." }
@@ -627,7 +634,7 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             return
         }
         .SaveMade { at, path } => {
-            let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("다른 곳에 저장"), default_name: .Some(base_name(path)) }) catch { _ => { tell_bot(mut s, at, "저장 창을 열 수 없습니다."); return } }
+            let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("다른 곳에 저장"), default_name: .Some(base_name(path)), allowed_extensions: if on_windows() { ending(path) } else { [] } }) catch { _ => { tell_bot(mut s, at, "저장 창을 열 수 없습니다."); return } }
             if picked is .Some(to) { tell_bot(mut s, at, save_made("${bot_dir(at)}/space/out/$path", slashed(to))) }
             return
         }

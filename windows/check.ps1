@@ -13,7 +13,7 @@ Is 'files in place' ((Test-Path "$app\vault_viewer.exe") -and (Test-Path "$app\h
 $home2 = Join-Path $env:TEMP '시험 사용자'
 Remove-Item -Recurse -Force $home2 -ErrorAction Ignore
 $vault = "$home2\내 위키"; $data = "$home2\AppData\Local\Vault Viewer"; $bin = "$home2\.local\bin"
-New-Item -ItemType Directory -Force "$vault\.obsidian", "$vault\raw", "$data\bots\1\space\files", "$data\bots\1\space\out", "$data\bots\1\space\skills", "$data\tools", $bin | Out-Null
+New-Item -ItemType Directory -Force "$vault\.obsidian", "$vault\raw", "$data\bots\1\space\files", "$data\bots\1\space\out", "$data\bots\1\space\skills", "$data\tools", "$home2\Desktop", $bin | Out-Null
 $utf8 = New-Object Text.UTF8Encoding $false
 function Put($file, $text) { [IO.File]::WriteAllText($file, $text, $utf8) }
 Put "$vault\첫 노트.md" "# 첫 노트`n`n[[둘째]]로 가는 링크`n"
@@ -118,13 +118,17 @@ Shot 'window-made'
 Press '월간 보고서.txt'
 Wait 'made file opened' { Get-Process | Where-Object { $_.MainWindowTitle -like '*월간 보고서*' } }
 Press '다른 곳에 저장'
-function Part($id) { foreach ($one in $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id))) {
-    $b = $one.FindFirst('Descendants', (New-Object Windows.Automation.PropertyCondition $A::AutomationIdProperty, $id)); if ($b) { return $b } } }
-Wait 'save dialog opened' { Part '1001' }
+function Part($id, $type) { $both = New-Object Windows.Automation.AndCondition (New-Object Windows.Automation.PropertyCondition $A::AutomationIdProperty, $id), (New-Object Windows.Automation.PropertyCondition $A::ControlTypeProperty, $type)
+    foreach ($one in $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id))) { $b = $one.FindFirst('Descendants', $both); if ($b) { return $b } } }
+$edit = [Windows.Automation.ControlType]::Edit; $button = [Windows.Automation.ControlType]::Button
+Wait 'save dialog opened' { Part '1001' $edit }
+Start-Sleep 1
 Shot 'window-save'
-(Part '1001').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue("$home2\옮긴 것.txt")
-(Part '1').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-Wait 'made file saved elsewhere' { (Test-Path "$home2\옮긴 것.txt") -and (Get-Content -Raw -Encoding utf8 "$home2\옮긴 것.txt") -eq '보고서' }
+# A new name without its ending, which is to be kept.
+(Part '1001' $edit).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue("$home2\Desktop\옮긴 것")
+(Part '1' $button).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+Wait 'made file saved elsewhere' { (Test-Path "$home2\Desktop\옮긴 것.txt") -and (Get-Content -Raw -Encoding utf8 "$home2\Desktop\옮긴 것.txt") -eq '보고서' }
+Shot 'window-saved'
 Press '새 봇 만들기'
 Wait 'bot window opened' { (Windows-Open) -eq 3 }
 Start-Sleep 1

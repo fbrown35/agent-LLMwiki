@@ -59,6 +59,7 @@ test "the files a bot made are told apart from what it said" {
     let (plain, none) = take_made("old.md를 읽었습니다.", outs)
     assert plain == "old.md를 읽었습니다." && none.len() == 0
     assert is_shown("a/B.PDF") && !is_shown("a.command") && !is_shown("a.exe") && !is_shown("pdf")
+    assert ending("a.b/표.v2.xlsx")[0] == "xlsx" && ending("a.b/c").len() == 0 && ending("1. 개요").len() == 0 && ending("a.").len() == 0
 }
 
 test "a made file is copied to where the user wants it" {
