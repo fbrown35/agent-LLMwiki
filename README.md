@@ -45,3 +45,7 @@ windows\check.ps1        # 설치해서 시험
 ```
 
 `later/kakaotalk`에는 지금은 뺀 카카오톡 연결이 정리되어 있습니다.
+
+## 라이선스
+
+[MIT](LICENSE). 단, `resources/llm-wiki.md`는 Andrej Karpathy가 쓴 글이라 이 라이선스에 들어가지 않으며, 권리는 원저자에게 있습니다.
