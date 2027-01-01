@@ -68,24 +68,44 @@ Is 'picture cut out' ((Help-Me picture "$env:TEMP\red.png" "$env:TEMP\red.raw" 1
 # The window.
 function Shot($name) { $s = [Windows.Forms.SystemInformation]::VirtualScreen; $i = New-Object Drawing.Bitmap $s.Width, $s.Height
     $g = [Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($s.Location, [Drawing.Point]::Empty, $s.Size); $i.Save((Join-Path (Resolve-Path dist) "$name.png")) }
-$w = Start-Process -PassThru "$app\vault_viewer.exe" "`"$vault`""
-Wait 'window opened' { $w.Refresh(); if ($w.HasExited) { throw "the app ended: $($w.ExitCode)" }; $w.MainWindowHandle -ne 0 }
-Start-Sleep 2
-Shot 'window'
-# Found the way a screen reader finds it.
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $A = [Windows.Automation.AutomationElement]
-Wait 'AI button pressed' {
-    $top = $A::FromHandle($w.MainWindowHandle)
-    $b = $top.FindFirst('Descendants', (New-Object Windows.Automation.PropertyCondition $A::NameProperty, 'AI'))
+# Found the way a screen reader finds it.
+function Press($name) { Wait "pressed $name" ({
+    $b = $A::FromHandle($w.MainWindowHandle).FindFirst('Descendants', (New-Object Windows.Automation.PropertyCondition $A::NameProperty, $name))
     if (!$b) { return $false }
-    $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); $true }
+    $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); $true }) }
+function Windows-Open { $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id)).Count }
+
+# A job that is under way, in the folder that was open last.
+$slash = $vault.Replace('\', '/')
+Put "$data\last-vault" "$slash`n첫 노트.md`n0`n`nnote`n"
+Remove-Item -Recurse "$data\job\base", "$data\job\work", "$data\job\done", "$data\job\answer"
+Put "$data\job\task" '오래 걸리는 일'
+$job = Start-Process -PassThru "$app\vault_viewer.exe" '--work'
+Put "$data\job\pid" "$($job.Id)"
+Wait 'long job under way' { Get-Process claude -ErrorAction Ignore }
+
+$w = Start-Process -PassThru "$app\vault_viewer.exe"
+Wait 'window opened' { $w.Refresh(); if ($w.HasExited) { throw "the app ended: $($w.ExitCode)" }; $w.MainWindowHandle -ne 0 }
+Start-Sleep 1
+Shot 'window'
+Press '그래프'
+Start-Sleep 1
+Shot 'window-graph'
+Press 'AI'
 Wait 'window started a worker' { Test-Path "$data\ai-status" }
 "status: $((Get-Content "$data\ai-status") -join ' ')"
 Is 'Claude found' ((Get-Content "$data\ai-status")[0] -eq 'yes')
-Start-Sleep 2
-Shot 'window-ai'
+Press '중지'
+Wait 'job and its AI stopped' { $job.HasExited -and !(Get-Process claude -ErrorAction Ignore) }
+Press '새 봇 만들기'
+Wait 'bot window opened' { (Windows-Open) -eq 2 }
+Start-Sleep 1
+Shot 'window-bot'
+Is 'still running' (!$w.HasExited)
 $null = $w.CloseMainWindow()
 Wait 'window closed' { $w.HasExited }
 Is "window ended well: $($w.ExitCode)" ($w.ExitCode -eq 0)
-Wait 'folder remembered' { (Test-Path "$data\last-vault") -and (Get-Content -Raw -Encoding utf8 "$data\last-vault").StartsWith($vault.Replace('\', '/')) }
+$kept = (Get-Content -Raw -Encoding utf8 "$data\last-vault").Split("`n")
+Is "place remembered: $($kept -join ' | ')" ($kept[0] -eq $slash -and $kept[1] -eq '첫 노트.md' -and $kept[3])
