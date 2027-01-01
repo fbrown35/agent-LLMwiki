@@ -51,7 +51,7 @@ fn win_helper(words: [str]) -> std.sys.Command needs { std.sys.Process } {
 /// Where the two AI programs and uv put themselves, under the user's folder.
 fn win_places() -> Vec<str> {
     [".local/bin", "AppData/Local/Programs/OpenAI/Codex/bin", "AppData/Local/Microsoft/WinGet/Links", "AppData/Roaming/npm"
-        "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex"]
+        "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin"]
 }
 
 /// A name becomes the program of that name in `path`: Windows itself would look only in its own list.

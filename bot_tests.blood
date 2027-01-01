@@ -54,8 +54,10 @@ test "only what the user allows gets to run from outside" {
         // Not in either list: the bot's own words never become a command.
         assert give_help(dir, "{\"use\":\"evil\",\"command\":\"rm\"}", mut on)? is .Some(_)
         assert wanted(1) is .None
-        assert give_help(dir, "{\"use\":\"far\",\"why\":\"필요\"}", mut on)? is .None
-        assert wanted(1) is .Some(_) && on.len() == 0
+        let said = give_help(dir, "{\"use\":\"far\",\"why\":\"필요\"}", mut on)?
+        assert on.len() == 0
+        // Windows has nothing to shut a server in with, so there it is refused outright.
+        if on_windows() { assert said is .Some(_) && wanted(1) is .None } else { assert said is .None && wanted(1) is .Some(_) }
         assert !std.sys.Fs.exists("$dir/mcp")?
     }
 }
