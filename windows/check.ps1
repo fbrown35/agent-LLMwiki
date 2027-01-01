@@ -125,7 +125,9 @@ Start-Sleep 2
 Shot 'window-save'
 # A new name without its ending, which is to be kept.
 Set-Clipboard "$home2\Desktop\옮긴 것"
-[Windows.Forms.SendKeys]::SendWait('^a^v{ENTER}')
+[Windows.Forms.SendKeys]::SendWait('^v')
+Start-Sleep 1
+[Windows.Forms.SendKeys]::SendWait('{ENTER}')
 Wait 'made file saved elsewhere' { (Test-Path "$home2\Desktop\옮긴 것.txt") -and (Get-Content -Raw -Encoding utf8 "$home2\Desktop\옮긴 것.txt") -eq '보고서' }
 Shot 'window-saved'
 Press '새 봇 만들기'
