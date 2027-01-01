@@ -71,6 +71,7 @@ Is 'picture cut out' ((Help-Me picture "$env:TEMP\red.png" "$env:TEMP\red.raw" 1
 # The window.
 function Shot($name) { $s = [Windows.Forms.SystemInformation]::VirtualScreen; $i = New-Object Drawing.Bitmap $s.Width, $s.Height
     $g = [Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($s.Location, [Drawing.Point]::Empty, $s.Size); $i.Save((Join-Path (Resolve-Path dist) "$name.png")) }
+trap { Shot 'failed'; break }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $A = [Windows.Automation.AutomationElement]
 # Found the way a screen reader finds it, in any of the app's windows.
@@ -118,15 +119,13 @@ Shot 'window-made'
 Press '월간 보고서.txt'
 Wait 'made file opened' { Get-Process | Where-Object { $_.MainWindowTitle -like '*월간 보고서*' } }
 Press '다른 곳에 저장'
-function Part($id, $type) { $both = New-Object Windows.Automation.AndCondition (New-Object Windows.Automation.PropertyCondition $A::AutomationIdProperty, $id), (New-Object Windows.Automation.PropertyCondition $A::ControlTypeProperty, $type)
-    foreach ($one in $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id))) { $b = $one.FindFirst('Descendants', $both); if ($b) { return $b } } }
-$edit = [Windows.Automation.ControlType]::Edit; $button = [Windows.Automation.ControlType]::Button
-Wait 'save dialog opened' { Part '1001' $edit }
-Start-Sleep 1
+$dialog = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@((New-Object Windows.Automation.PropertyCondition $A::NameProperty, '다른 곳에 저장'), (New-Object Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([Windows.Automation.ControlType]::Window))))
+Wait 'save dialog opened' { foreach ($one in $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id))) { if ($one.FindFirst('Subtree', $dialog)) { return $true } } }
+Start-Sleep 2
 Shot 'window-save'
 # A new name without its ending, which is to be kept.
-(Part '1001' $edit).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue("$home2\Desktop\옮긴 것")
-(Part '1' $button).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+Set-Clipboard "$home2\Desktop\옮긴 것"
+[Windows.Forms.SendKeys]::SendWait('^a^v{ENTER}')
 Wait 'made file saved elsewhere' { (Test-Path "$home2\Desktop\옮긴 것.txt") -and (Get-Content -Raw -Encoding utf8 "$home2\Desktop\옮긴 것.txt") -eq '보고서' }
 Shot 'window-saved'
 Press '새 봇 만들기'
