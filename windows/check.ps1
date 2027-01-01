@@ -77,9 +77,10 @@ function Press($name) { Wait "pressed $name" ({
     $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); $true }) }
 function Windows-Open { $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id)).Count }
 
+Put "$vault\AGENTS.md" "# 규칙`n"
 # A job that is under way, in the folder that was open last.
 $slash = $vault.Replace('\', '/')
-Put "$data\last-vault" "$slash`n첫 노트.md`n0`n`nnote`n"
+Put "$data\last-vault" "$slash`n첫 노트`n0`n`nnote`n"
 Remove-Item -Recurse "$data\job\base", "$data\job\work", "$data\job\done", "$data\job\answer"
 Put "$data\job\task" '오래 걸리는 일'
 $job = Start-Process -PassThru "$app\vault_viewer.exe" '--work'
@@ -108,4 +109,4 @@ $null = $w.CloseMainWindow()
 Wait 'window closed' { $w.HasExited }
 Is "window ended well: $($w.ExitCode)" ($w.ExitCode -eq 0)
 $kept = (Get-Content -Raw -Encoding utf8 "$data\last-vault").Split("`n")
-Is "place remembered: $($kept -join ' | ')" ($kept[0] -eq $slash -and $kept[1] -eq '첫 노트.md' -and $kept[3])
+Is "place remembered: $($kept -join ' | ')" ($kept[0] -eq $slash -and $kept[1] -eq '첫 노트' -and $kept[3])
