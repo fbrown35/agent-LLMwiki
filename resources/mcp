@@ -1,0 +1,16 @@
+markitdown	PDF, Word, Excel, PowerPoint, HTML을 마크다운으로 읽기	local	uvx	markitdown-mcp==0.0.1a9
+pandoc	문서 형식 바꾸기(마크다운, Word, HTML, EPUB 등)	local	uvx	--with	pypandoc_binary==1.17	mcp-pandoc==0.11.1
+word	Word(docx) 만들기와 고치기	local	uvx	--from	office-word-mcp-server==1.1.11	word_mcp_server
+excel	Excel(xlsx) 만들기와 고치기	local	uvx	excel-mcp-server==2.6.6	stdio
+powerpoint	PowerPoint(pptx) 만들기와 고치기	local	uvx	--with	mcp<2	--from	office-powerpoint-mcp-server==2.0.7	ppt_mcp_server
+hwpx	한글(hwpx) 만들기와 고치기	local	uvx	hwpx-mcp-server==8.3.4
+pdf	PDF에서 글, 표, 그림 정보 읽기	local	npx	-y	@sylphx/pdf-reader-mcp@8.6.0
+filesystem	봇 폴더의 파일 다루기	local	npx	-y	@modelcontextprotocol/server-filesystem@2.6.0	{space}
+memory	대화가 바뀌어도 남는 기억	local	npx	-y	@modelcontextprotocol/server-memory@2.2.4
+thinking	긴 문제를 단계로 나눠 생각하기	local	npx	-y	@modelcontextprotocol/server-sequential-thinking@2.2.2
+fetch	웹 페이지 읽기	web	uvx	mcp-server-fetch==2026.12.25
+duckduckgo	웹 검색	web	uvx	duckduckgo-mcp-server==0.8.0
+wikipedia	위키백과 찾기	web	uvx	wikipedia-mcp==2.0.1
+arxiv	arXiv 논문 찾고 읽기	web	uvx	arxiv-mcp-server==0.8.5
+context7	프로그램 라이브러리의 최신 설명서	web	npx	-y	@upstash/context7-mcp@4.9.22
+time	여러 지역의 시각과 시간 계산	local	uvx	mcp-server-time==2026.12.25

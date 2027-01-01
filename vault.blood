@@ -1,0 +1,319 @@
+/// Reads a folder of Markdown notes (never writes to it) and resolves the links between them.
+namespace vault_viewer
+
+@derive(Copy, Eq, Show)
+pub struct Ink {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub code: bool = false
+}
+
+/// Where a piece of text leads: a note in this vault, a wiki link with no note, or the web.
+@derive(Copy, Eq, Show)
+pub enum Target { Note(u64), Missing, External }
+
+@derive(Eq, Show)
+pub struct Seg {
+    pub text: str
+    pub ink: Ink = Ink {}
+    pub link: Option<Target> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Para, Heading(u64), Code, Rule, Row { header: bool } }
+
+/// One block of a note. Everything but a table row has a single cell.
+@derive(Eq, Show)
+pub struct Piece {
+    pub shape: Shape
+    pub cells: Vec<Vec<Seg>> = []
+    pub indent: u64 = 0
+    pub quote: u64 = 0
+    pub marker: str = ""
+}
+
+pub struct Note {
+    /// Path inside the vault, without `.md`.
+    pub path: str
+    pub name: str
+    pub pieces: Vec<Piece>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Edge { pub a: u64, pub b: u64 }
+
+pub struct Vault {
+    pub root: str
+    pub notes: Vec<Note>
+    pub edges: Vec<Edge>
+    /// Notes and folders that could not be read.
+    pub skipped: u64
+}
+
+/// Lowercased and composed, so a Korean file name macOS stores as separate jamo matches a typed link.
+/// shortcut: does not reorder stacked combining marks, use full NFC if a vault ever needs it.
+pub fn fold(s: str) -> str {
+    let out = ""
+    let last: Option<std.text.Char> = .None
+    for c in s.chars() {
+        if last is .Some(p) {
+            if std.text.compose(p, c) is .Some(joined) {
+                last = .Some(joined)
+                continue
+            }
+            std.text.push_char(mut out, p)
+        }
+        last = .Some(c)
+    }
+    if last is .Some(p) { std.text.push_char(mut out, p) }
+    std.text.lower(out)
+}
+
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+fn strip_md(s: str) -> str {
+    if std.text.ascii_lower_str(s).ends_with(".md") { s[0..s.len() - 3].clone() } else { s.clone() }
+}
+
+fn before(s: str, mark: str) -> str {
+    let at = s.find(mark) catch { NotFound {} => s.len() }
+    s[0..at].clone()
+}
+
+/// Exact vault paths win over bare note names; the first of two equal names wins.
+pub fn index_notes(paths: [str]) -> Map<str, u64> {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..paths.len() { index.insert(fold(paths[i]), i) }
+    for i in 0..paths.len() {
+        let name = fold(base_name(paths[i]))
+        if !index.contains(name) { index.insert(name, i) }
+    }
+    index
+}
+
+/// `[[dest]]`: a vault path or a note name, with an optional `#heading`.
+fn resolve_wiki(index: Map<str, u64>, dest: str) -> Target {
+    let key = fold(strip_md(before(dest, "#").trim()))
+    if index.lookup(key) is .Some(i) { return .Note(i) }
+    if index.lookup(base_name(key)) is .Some(i) { return .Note(i) }
+    .Missing
+}
+
+/// `[text](dest)`: relative to the note's own folder, or to the vault root.
+fn resolve_href(index: Map<str, u64>, dir: str, dest: str) -> Target {
+    if dest.contains("://") || dest.starts_with("mailto:") { return .External }
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, before(dest, "#"))
+    if !std.text.ascii_lower_str(plain).ends_with(".md") { return .External }
+    let key = fold(strip_md(plain))
+    let near = std.path.normalize(std.path.join(fold(dir), key))
+    if index.lookup(near) is .Some(i) { return .Note(i) }
+    let rooted = std.path.normalize(if key.starts_with("/") { key[1..key.len()].clone() } else { key })
+    if index.lookup(rooted) is .Some(i) { return .Note(i) }
+    .Missing
+}
+
+fn push_seg(mut out: Vec<Seg>, text: str, ink: Ink, link: Option<Target>) {
+    if text.is_empty() { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].ink == ink && out[n - 1].link == link {
+        out[n - 1].text.push(text)
+    } else {
+        out.push(Seg { text: text.clone(), ink, link })
+    }
+}
+
+/// Splits `[[target|label]]` out of plain text. Runs after Markdown, so code is never touched.
+fn split_wiki(index: Map<str, u64>, segs: Vec<Seg>) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for s in segs {
+        if s.ink.code || !(s.link is .None) {
+            push_seg(mut out, s.text, s.ink, s.link)
+            continue
+        }
+        let at: u64 = 0
+        while at < s.text.len() {
+            let open = s.text.find_from("[[", at) catch { NotFound {} => break }
+            let close = s.text.find_from("]]", open) catch { NotFound {} => break }
+            let inner = s.text[open + 2..close].clone()
+            let lead = s.text[at..open].clone()
+            // `![[x]]` embeds a note: shown as a link to it.
+            if lead.ends_with("!") { lead = lead[0..lead.len() - 1].clone() }
+            push_seg(mut out, lead, s.ink, .None)
+            let dest = before(inner, "|")
+            let label = if dest.len() < inner.len() { inner[dest.len() + 1..inner.len()].clone() } else { dest.clone() }
+            // `[[#heading]]` points inside the same note.
+            let link: Option<Target> = if dest.trim().starts_with("#") { .None } else { .Some(resolve_wiki(index, dest)) }
+            push_seg(mut out, label, s.ink, link)
+            at = close + 2
+        }
+        push_seg(mut out, s.text[at..s.text.len()].clone(), s.ink, .None)
+    }
+    out
+}
+
+fn utf8(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? "" }
+
+fn inline_segs(index: Map<str, u64>, dir: str, mut sc: md.Inlines, text: [u8], cell: bool) -> Vec<Seg> {
+    let segs: Vec<Seg> = []
+    let ink = Ink {}
+    let link: Option<Target> = .None
+    if cell {
+        sc.parse_cell(text) { e => take_inline(index, dir, e, mut segs, mut ink, mut link) }
+    } else {
+        sc.parse(text) { e => take_inline(index, dir, e, mut segs, mut ink, mut link) }
+    }
+    split_wiki(index, segs)
+}
+
+fn take_inline(index: Map<str, u64>, dir: str, e: md.Inline, mut segs: Vec<Seg>, mut ink: Ink, mut link: Option<Target>) {
+    match e {
+        .Text { text } => push_seg(mut segs, utf8(text), ink, link)
+        .Code { text } => push_seg(mut segs, utf8(text), Ink { code: true, ..ink }, link)
+        .Html { text } => push_seg(mut segs, utf8(text), ink, link)
+        .Autolink { text, .. } => push_seg(mut segs, utf8(text), ink, .Some(.External))
+        .Open { tag } => set_ink(mut ink, tag, true)
+        .Close { tag } => set_ink(mut ink, tag, false)
+        .Link { dest, .. } => link = .Some(resolve_href(index, dir, utf8(dest)))
+        .EndLink => link = .None
+        .Image { .. } => push_seg(mut segs, "🖼 ", ink, link)
+        .EndImage => {}
+        .Break { kind } => push_seg(mut segs, if kind is .Hard { "\n" } else { " " }, ink, link)
+    }
+}
+
+fn set_ink(mut ink: Ink, tag: md.Tag, on: bool) {
+    match tag { .Em => ink.italic = on, .Strong => ink.bold = on, .Del => ink.strike = on }
+}
+
+/// Parses one note. `dir` is the note's folder inside the vault.
+pub fn parse_note(index: Map<str, u64>, dir: str, src: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let body = src.replace("\r\n", "\n")
+    if body.starts_with("---\n") {
+        // YAML properties: shown as they are, and their [[links]] count.
+        let end = body.find_from("\n---", 3) ?? body.len()
+        if end < body.len() {
+            let yaml = body[4..std.num.max<u64>(end, 4)].clone()
+            out.push(Piece { shape: .Code, cells: [split_wiki(index, [Seg { text: yaml }])] })
+            let rest = end + 4
+            body = body[rest..body.len()].clone()
+        }
+    }
+    let lists: u64 = 0
+    let quote: u64 = 0
+    let marker = ""
+    md.parse_events(body, .Gfm) { batch, sc =>
+        for ev in batch.events {
+            match ev {
+                .Quote { count } => quote += count
+                .EndQuote { count } => quote -= count
+                .EndList { count, .. } => lists -= count
+                .EndItem => {}
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { lists += 1 }
+                    marker = match task {
+                        .Unchecked => "☐"
+                        .Checked => "☑"
+                        .None => match kind { .Bullet => "•", .Ordered { start } => "${start}." }
+                    }
+                }
+                .Heading { level, text } => {
+                    let cells: Vec<Vec<Seg>> = [inline_segs(index, dir, mut sc, text.slice(batch.text), false)]
+                    out.push(Piece { shape: .Heading(level), cells, indent: lists, quote, marker: std.mem.take(mut marker) })
+                }
+                .Para { text, .. } => {
+                    let cells: Vec<Vec<Seg>> = [inline_segs(index, dir, mut sc, text.slice(batch.text), false)]
+                    out.push(Piece { shape: .Para, cells, indent: lists, quote, marker: std.mem.take(mut marker) })
+                }
+                .Rule => out.push(Piece { shape: .Rule, indent: lists, quote })
+                .Code { text, .. } | .Raw { text } => {
+                    let code = utf8(text.slice(batch.text))
+                    if code.ends_with("\n") { code = code[0..code.len() - 1].clone() }
+                    out.push(Piece { shape: .Code, cells: [[Seg { text: code }]], indent: lists, quote })
+                }
+                .Table { text, layout } => {
+                    let table = text.slice(batch.text)
+                    let head: Vec<Vec<Seg>> = []
+                    for i in layout.start..layout.end {
+                        head.push(inline_segs(index, dir, mut sc, batch.columns[i].cell.slice(table), true))
+                    }
+                    let width = head.len()
+                    out.push(Piece { shape: .Row { header: true }, cells: head, indent: lists, quote })
+                    let spans: Vec<md.Span> = []
+                    for line in utf8(table[layout.body..table.len]).lines() {
+                        spans.clear()
+                        let row = std.bytes.of_str(line)
+                        md.split_table_row(row, mut spans)
+                        let cells: Vec<Vec<Seg>> = []
+                        for i in 0..width {
+                            if i < spans.len() {
+                                cells.push(inline_segs(index, dir, mut sc, spans[i].slice(row), true))
+                            } else {
+                                cells.push([])
+                            }
+                        }
+                        out.push(Piece { shape: .Row { header: false }, cells, indent: lists, quote })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn open_vault(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    let report = std.fs_ops.walk_dir_report(root)?
+    let skipped = report.skipped.len()
+    let files: Vec<str> = []
+    let paths: Vec<str> = []
+    for e in report.entries {
+        let rel = under(root, e.path)
+        // Dot folders hold app data (.obsidian, .git, .trash), not notes.
+        if e.is_dir || rel.starts_with(".") || rel.contains("/.") { continue }
+        if !std.text.ascii_lower_str(rel).ends_with(".md") { continue }
+        paths.push(strip_md(rel))
+        files.push(e.path.clone())
+    }
+    let index = index_notes(paths)
+    let notes: Vec<Note> = []
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        let dir = std.path.parent(path) ?? ""
+        // An unreadable note stays in the list and says so, instead of silently vanishing.
+        let pieces: Vec<Piece> = try { parse_note(index, dir, std.sys.Fs.read_text(files[i])?) } catch {
+            _ => {
+                skipped += 1
+                let note: Vec<Piece> = [Piece { shape: .Para, cells: [[Seg { text: "이 노트를 읽을 수 없습니다." }]] }]
+                note
+            }
+        }
+        notes.push(Note { name: base_name(path), path, pieces })
+    }
+    let edges = collect_edges(notes)
+    Vault { root: root.clone(), notes, edges, skipped }
+}
+
+fn collect_edges(notes: [Note]) -> Vec<Edge> {
+    let seen: Set<u64> = Set.new()
+    let edges: Vec<Edge> = []
+    let n = notes.len()
+    for i in 0..n {
+        for p in notes[i].pieces {
+            for cell in p.cells {
+                for s in cell {
+                    if s.link is .Some(.Note(j)) {
+                        let a = std.num.min<u64>(i, j)
+                        let b = std.num.max<u64>(i, j)
+                        if a != b && seen.insert(a * n + b) { edges.push(Edge { a, b }) }
+                    }
+                }
+            }
+        }
+    }
+    edges
+}

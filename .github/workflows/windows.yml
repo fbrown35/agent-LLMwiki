@@ -1,0 +1,43 @@
+name: Windows
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Blood 0.0.30
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\install.ps1
+          & $env:RUNNER_TEMP\install.ps1 -Version 0.0.30 -ExpectedSha256 cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Tools
+        shell: pwsh
+        run: |
+          clang --version
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Test
+        shell: pwsh
+        run: |
+          blood check --all-errors
+          if ($LASTEXITCODE) { exit 1 }
+          blood test
+      - name: Build
+        shell: pwsh
+        run: windows\build.ps1
+      - name: Use it
+        shell: pwsh
+        run: windows\check.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows
+          path: |
+            dist/*.exe
+            dist/*.png

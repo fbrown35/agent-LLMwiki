@@ -1,0 +1,111 @@
+/// The input box: several lines, files to go with them, and speech turned into text.
+namespace vault_viewer
+
+/// Text in an editor.
+pub struct Page { pub doc: ui.SharedDocument, pub pane: ui.authority.Owner }
+
+/// `n` counts the editors made so far. A new text needs a new editor: late keys go to the old one.
+pub fn new_page(mut n: u64, text: str, window: u64) -> Option<Page> {
+    n += 1
+    let doc = ui.SharedDocument.new(ui.key("page").child("$n"), text.clone(), ui.doc.HistoryLimit {}, 1)?
+    let pane = doc.mount(ui.key("pane").child("$n"), window)?
+    .Some(Page { doc: move doc, pane })
+}
+
+pub fn page_text(p: Option<Page>) -> str {
+    let .Some(page) = p else { return "" }
+    page.doc.text().to_owned()
+}
+
+pub fn edit_page(mut p: Option<Page>, change: ui.EditorChange) {
+    let open = move p
+    p = .None
+    let .Some(page) = move open else { return }
+    let doc = move page.doc
+    let _ = doc.apply_change(change)
+    p = .Some(Page { doc: move doc, pane: page.pane })
+}
+
+/// Speech being written into input box `at`, after the text that was there `before`.
+pub struct Voice { pub at: u64, pub pid: u64, pub before: str, pub heard: str = "" }
+
+fn voice_file() -> str needs { std.sys.Env } { "${support()}/voice" }
+
+/// Starts the helper that listens, which writes what it hears to a file.
+pub fn listen(mut s: State, at: u64, before: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.make_dir_all(support()) catch { _ => {} }
+    std.sys.Fs.remove(voice_file()) catch { _ => {} }
+    let pid = start("${here()}/voice", [voice_file(), "${std.sys.Process.pid()}"], "음성 입력") catch { Trouble { text } => { s.notice = text; return } }
+    s.voice = .Some(Voice { at, pid, before: if before.trim().is_empty() { "" } else { "${before.trim_end()} " } })
+}
+
+/// Stops listening; the text heard so far stays in the box.
+pub fn hush(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let pid = if s.voice is .Some(voice) { voice.pid } else { return }
+    let _ = hear(mut s)
+    std.sys.Process.kill(pid, 15) catch { _ => {} }
+    std.sys.Fs.remove(voice_file()) catch { _ => {} }
+    s.voice = .None
+}
+
+/// Puts newly heard words in the box; true when there were any.
+pub fn hear(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(voice) = s.voice else { return false }
+    let heard = std.sys.Fs.read_text(voice_file()) catch { _ => return false }
+    if heard == voice.heard { return false }
+    if heard.starts_with("!") {
+        let at = voice.at
+        s.voice = .None
+        say_to(mut s, at, heard.replace("!", ""))
+        return true
+    }
+    let now = Voice { at: voice.at, pid: voice.pid, before: voice.before.clone(), heard }
+    set_ask(mut s, now.at, "${now.before}${now.heard}")
+    s.voice = .Some(move now)
+    true
+}
+
+/// Shows `text` above input box `at`.
+fn say_to(mut s: State, at: u64, text: str) {
+    if at == 0 { s.notice = text.clone(); return }
+    for b in mut s.bots { if b.id == at { b.notice = text.clone() } }
+}
+
+fn set_ask(mut s: State, at: u64, text: str) {
+    if at == 0 { s.ask = new_page(mut s.pages, text, 1); return }
+    for b in mut s.bots { if b.id == at { b.ask = new_page(mut s.pages, text, b.window) } }
+}
+
+pub fn attach(mut s: State, at: u64, files: [str]) {
+    if at == 0 { for f in files { if !s.files.contains(f) { s.files.push(f.clone()) } }; return }
+    for b in mut s.bots { if b.id == at { for f in files { if !b.files.contains(f) { b.files.push(f.clone()) } } } }
+}
+
+// ---- drawing ----
+
+fn draw_page(mut v: ui.View<Msg>, key: str, label: str, p: Option<Page>, low: f32, width: f32, send: (move ui.EditorChange) -> Msg) {
+    let t = theme()
+    let .Some(page) = p else { return }
+    let paper = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)), radius: 6.0, pad: ui.Insets.all(10.0) })
+    // Grows with the text, but is never too small to aim at.
+    let short = page.doc.line_count() < 4 && page.doc.len() < 200
+    v.editor(key, label, page.doc, page.pane, ui.EditorSpec { w: .Fixed { pt: width }, h: if short { .Fixed { pt: low } } else { .Hug }, style: paper }, send)
+}
+
+fn draw_ask(s: State, mut v: ui.View<Msg>, at: u64, p: Option<Page>, files: [str], width: f32, go: str, move msg: Msg) {
+    draw_page(mut v, "ask", "할 일이나 질문", p, 100.0, width, |move change| .AskEdit { at, change: move change })
+    for i in 0..files.len() {
+        let parts = slashed(files[i]).split("/")
+        v.row("file${i}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.label("첨부: ${parts[parts.len() - 1]}")
+            press(mut v, "drop", "빼기", .DropFile { at, i })
+        }
+    }
+    let live = if s.voice is .Some(voice) { voice.at == at } else { false }
+    v.row("go", ui.Box { gap: 8.0 }) { mut v =>
+        press(mut v, "send", go, move msg)
+        press(mut v, "files", "파일 첨부", .AddFiles(at))
+        // shortcut: no speech on Windows, whose own recognizer for apps has no Korean; add a helper when it does
+        if !on_windows() { press(mut v, "voice", if live { "듣는 중 · 멈추기" } else { "음성 입력" }, .Listen(at)) }
+    }
+}

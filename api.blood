@@ -1,0 +1,173 @@
+/// An AI reached with an API key has no hands of its own: it asks for files, and this hands them over.
+namespace vault_viewer
+
+/// Keys go only over an encrypted connection, or to a model on this Mac.
+pub fn is_safe_url(url: str) -> bool {
+    if url.contains(" ") || url.contains("@") || url.contains("\n") { return false }
+    for local in ["http://localhost", "http://127.0.0.1"] {
+        if url == local || url.starts_with("$local:") || url.starts_with("$local/") { return true }
+    }
+    url.starts_with("https://") && url.len() > 8
+}
+
+fn field(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// Posts `body` and returns the answer.
+fn post(job: str, url: str, header: str, key: str, body: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    std.sys.write_text("$job/request", body) catch { _ => fail Trouble { text: "작업 폴더에 쓸 수 없습니다." } }
+    let c = curl()
+    c.env = .Some(secret_env(key))
+    c.args = ["-qsS", "--max-time", "900", "--retry", "3", "-o", "$job/response", "-w", "%{http_code}"
+        "--variable", "%VAULT_KEY", "--expand-header", "$header{{VAULT_KEY}}"
+        "-H", "content-type: application/json", "-H", "anthropic-version: 2026-10-21", "-H", "anthropic-beta: server-side-fallback-2026-07-01"
+        "--data-binary", "@$job/request", url.clone()]
+    let status = done(c, "API")?
+    let text = std.sys.Fs.read_text("$job/response") ?? ""
+    let v = std.json.Value.parse(text) catch { _ => fail Trouble { text: "API 응답을 읽을 수 없습니다 (HTTP $status)." } }
+    if status.trim() != "200" {
+        let why = if v.get_view("error") is .Some(e) { field(e, "message") } else { "" }
+        fail Trouble { text: "API 오류 (HTTP $status): $why" }
+    }
+    v
+}
+
+struct Tool { name: str, about: str, params: str }
+
+fn tools(writes: bool) -> Vec<Tool> {
+    let path = "\"path\":{\"type\":\"string\",\"description\":\"위키 폴더부터의 경로\"}"
+    let all: Vec<Tool> = [
+        Tool { name: "list_files", about: "위키의 모든 파일 경로", params: "{\"type\":\"object\",\"properties\":{}}" }
+        Tool { name: "read_file", about: "텍스트 파일 하나의 내용", params: "{\"type\":\"object\",\"properties\":{$path},\"required\":[\"path\"]}" }
+    ]
+    if writes {
+        all.push(Tool { name: "write_file", about: "노트 하나를 이 내용 전체로 쓰거나 새로 만듭니다. .md만 되고 raw/는 안 됩니다."
+            params: "{\"type\":\"object\",\"properties\":{$path,\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}" })
+    }
+    all
+}
+
+const READ_MOST: u64 = 400_000
+
+/// Does what the AI asked inside the copy; a failure is told to the AI, which can try something else.
+pub fn use_tool(work: str, name: str, input: std.json.Value, writes: bool) -> str needs { std.sys.Fs } fails { Trouble } {
+    if name == "list_files" {
+        let out: Vec<str> = []
+        let report = std.fs_ops.walk_dir_report(work) catch { _ => fail Trouble { text: "폴더를 읽을 수 없습니다." } }
+        for e in report.entries { if !e.is_dir { out.push(under(work, e.path)) } }
+        return std.text.join(out, "\n")
+    }
+    let path = field(input, "path")
+    if !is_inside(path) { fail Trouble { text: "위키 폴더 안의 경로가 아닙니다." } }
+    if name == "read_file" {
+        let text = std.sys.Fs.read_text("$work/$path") catch { _ => fail Trouble { text: "텍스트 파일로 읽을 수 없습니다: $path" } }
+        if text.len() > READ_MOST { fail Trouble { text: "파일이 너무 큽니다: $path" } }
+        return text
+    }
+    if name != "write_file" || !writes { fail Trouble { text: "없는 도구입니다: $name" } }
+    if !may_write(path) { fail Trouble { text: "쓸 수 없는 파일입니다: $path" } }
+    let .Some(content) = input.get_view("content") else { fail Trouble { text: "content가 없습니다." } }
+    let .Some(text) = content.as_str() else { fail Trouble { text: "content가 글이 아닙니다." } }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent("$work/$path")?)?
+        std.sys.write_text("$work/$path", text)?
+    } catch { _ => fail Trouble { text: "쓰지 못했습니다: $path" } }
+    "저장했습니다: $path"
+}
+
+/// The next turn: what to send back after `reply`, or the final answer.
+pub struct Turn { pub messages: Vec<str> = [], pub answer: str = "" }
+
+fn quote(s: str) -> str { std.json.encode(s) }
+
+pub fn claude_turn(work: str, reply: std.json.Value, writes: bool) -> Turn needs { std.sys.Fs } fails { Trouble } {
+    let stop = field(reply, "stop_reason")
+    let .Some(content) = reply.get_view("content") else { fail Trouble { text: "API 응답에 내용이 없습니다." } }
+    let text = ""
+    let results: Vec<str> = []
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        let kind = field(b, "type")
+        if kind == "text" { text.push(field(b, "text")) }
+        if kind == "tool_use" && stop == "tool_use" {
+            let bad = false
+            let out = use_tool(work, field(b, "name"), b.get_view("input") ?? b, writes) catch { Trouble { text } => { bad = true; text } }
+            results.push("{\"type\":\"tool_result\",\"tool_use_id\":${quote(field(b, "id"))},\"is_error\":$bad,\"content\":${quote(out)}}")
+        }
+    }
+    if stop == "end_turn" { return Turn { answer: text } }
+    if stop == "refusal" { fail Trouble { text: "AI가 이 작업을 거절했습니다." } }
+    if stop == "max_tokens" { fail Trouble { text: "답이 너무 길어 중간에 끊겼습니다. 작업을 나눠 주세요." } }
+    if results.len() == 0 { fail Trouble { text: "API가 작업을 끝내지 않았습니다 ($stop)." } }
+    // The reply goes back exactly as it came, thinking included, or the API refuses the next turn.
+    Turn { messages: ["{\"role\":\"assistant\",\"content\":${content.encode()}}", "{\"role\":\"user\",\"content\":[${std.text.join(results, ",")}]}"] }
+}
+
+pub fn open_turn(work: str, reply: std.json.Value, writes: bool) -> Turn needs { std.sys.Fs } fails { Trouble } {
+    let .Some(choices) = reply.get_view("choices") else { fail Trouble { text: "API 응답에 내용이 없습니다." } }
+    let .Some(choice) = choices.at_view(0) else { fail Trouble { text: "API 응답에 내용이 없습니다." } }
+    let .Some(message) = choice.get_view("message") else { fail Trouble { text: "API 응답에 내용이 없습니다." } }
+    let text = field(message, "content")
+    let end = field(choice, "finish_reason")
+    if end == "length" { fail Trouble { text: "답이 너무 길어 중간에 끊겼습니다. 작업을 나눠 주세요." } }
+    if end == "content_filter" { fail Trouble { text: "AI가 이 작업을 거절했습니다." } }
+    let calls = message.get_view("tool_calls")
+    let .Some(list) = calls else { return Turn { answer: text } }
+    if list.len() == 0 { return Turn { answer: text } }
+    let out: Vec<str> = ["{\"role\":\"assistant\",\"content\":${quote(text)},\"tool_calls\":${list.encode()}}"]
+    for i in 0..list.len() {
+        let .Some(call) = list.at_view(i) else { continue }
+        let .Some(f) = call.get_view("function") else { continue }
+        let said = try {
+            use_tool(work, field(f, "name"), std.json.Value.parse(field(f, "arguments"))?, writes)?
+        } catch {
+            Trouble { text } => "오류: $text"
+            _ => "오류: 인자가 올바른 JSON이 아닙니다."
+        }
+        out.push("{\"role\":\"tool\",\"tool_call_id\":${quote(field(call, "id"))},\"content\":${quote(said)}}")
+    }
+    Turn { messages: out }
+}
+
+const TURNS: u64 = 100
+
+fn run_api(a: Setup, ai: u64, job: str, brief: str, task: str, writes: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost } fails { Trouble } {
+    let claude = ai == CLAUDE_API
+    if !claude && !is_safe_url(a.url) { fail Trouble { text: "API 주소는 https://로 시작해야 합니다." } }
+    let model = if claude { a.claude_model } else { a.model }
+    if model.is_empty() { fail Trouble { text: "${ai_name(ai)}: 모델 이름을 적어 주세요." } }
+    let secret = ui.desktop.CredentialHost.get(SERVICE, account(a, ai)) catch { _ => fail Trouble { text: "${ai_name(ai)}: API 키를 먼저 입력해 주세요." } }
+    let key = std.text.from_utf8(secret) catch { _ => fail Trouble { text: "${ai_name(ai)}: API 키를 다시 입력해 주세요." } }
+    let specs: Vec<str> = []
+    for t in tools(writes) {
+        specs.push(if claude {
+            "{\"name\":${quote(t.name)},\"description\":${quote(t.about)},\"input_schema\":${t.params}}"
+        } else {
+            "{\"type\":\"function\",\"function\":{\"name\":${quote(t.name)},\"description\":${quote(t.about)},\"parameters\":${t.params}}}"
+        })
+    }
+    let head = "{\"model\":${quote(model)},\"tools\":[${std.text.join(specs, ",")}]"
+    let messages: Vec<str> = []
+    if claude {
+        head = "$head,\"max_tokens\":16000,\"cache_control\":{\"type\":\"ephemeral\"},\"system\":${quote(brief)}"
+        // Settings only the default model is known to take; a declined request goes to another Claude.
+        if model == "claude-opus-5-6" { head = "$head,\"output_config\":{\"effort\":\"medium\"},\"fallbacks\":\"default\"" }
+    } else {
+        messages.push("{\"role\":\"system\",\"content\":${quote(brief)}}")
+    }
+    messages.push("{\"role\":\"user\",\"content\":${quote(task)}}")
+    // shortcut: a job ends after 100 requests, raise it when real jobs run out
+    for _ in 0..TURNS {
+        let body = "$head,\"messages\":[${std.text.join(messages, ",")}]}"
+        let turn = if claude {
+            claude_turn("$job/work", post(job, "https://api.anthropic.com/v1/messages", "x-api-key: ", key, body)?, writes)?
+        } else {
+            open_turn("$job/work", post(job, "${a.url}/chat/completions", "authorization: Bearer ", key, body)?, writes)?
+        }
+        if turn.messages.len() == 0 { return turn.answer }
+        for m in turn.messages { messages.push(m.clone()) }
+    }
+    fail Trouble { text: "${ai_name(ai)}: 요청이 너무 많아 멈췄습니다. 작업을 나눠 주세요." }
+}

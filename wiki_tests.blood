@@ -1,0 +1,75 @@
+namespace vault_viewer
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+/// The same small wiki as the vault, the untouched copy and the AI's copy, plus the AI's edits.
+fn edited() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/v", "/base", "/work"] {
+        put("$dir/A.md", "old")?
+        put("$dir/B.md", "gone soon")?
+        put("$dir/raw/src.md", "source")?
+    }
+    put("/work/A.md", "new")?
+    put("/work/wiki/C.md", "made")?
+    put("/work/raw/src.md", "tampered")?
+    put("/work/.git/hooks/x.md", "no")?
+    put("/work/run.sh", "no")?
+    std.sys.Fs.remove("/work/B.md")?
+}
+
+test "approved changes reach the vault; originals, hidden files and other types never do" {
+    provide { std.sys.MemFs } {
+        edited()?
+        let list = changes("/base", "/work")?
+        assert list.len() == 3
+        assert apply("/v", "/base", "/work", list)?.len() == 0
+        assert std.sys.Fs.read_text("/v/A.md")? == "new"
+        assert std.sys.Fs.read_text("/v/wiki/C.md")? == "made"
+        assert !std.sys.Fs.exists("/v/B.md")?
+        assert std.sys.Fs.read_text("/v/raw/src.md")? == "source"
+        assert !std.sys.Fs.exists("/v/.git")? && !std.sys.Fs.exists("/v/run.sh")?
+    }
+}
+
+test "a note edited in the vault meanwhile blocks every change" {
+    provide { std.sys.MemFs } {
+        edited()?
+        put("/v/A.md", "mine")?
+        let blocked = apply("/v", "/base", "/work", changes("/base", "/work")?)?
+        assert blocked.len() == 1 && blocked[0] == "A.md"
+        assert std.sys.Fs.read_text("/v/A.md")? == "mine"
+        assert std.sys.Fs.exists("/v/B.md")? && !std.sys.Fs.exists("/v/wiki")?
+    }
+}
+
+test "a new note is not written through a folder the copy left out" {
+    provide { std.sys.MemFs } {
+        put("/base/A.md", "a")?
+        put("/work/A.md", "a")?
+        put("/work/link/N.md", "n")?
+        put("/v/A.md", "a")?
+        put("/v/link/other.md", "x")?
+        assert apply("/v", "/base", "/work", changes("/base", "/work")?)?.len() == 1
+        assert !std.sys.Fs.exists("/v/link/N.md")?
+    }
+}
+
+test "preparing a folder keeps the files already in it" {
+    provide { std.sys.MemFs } {
+        put("/v/SOUL.md", "mine")?
+        assert !is_ready("/v")
+        prepare("/v", "pattern")?
+        assert is_ready("/v")
+        assert std.sys.Fs.read_text("/v/SOUL.md")? == "mine"
+        let text = briefing("/v")
+        assert text.contains("mine") && text.contains("pattern") && text.contains("위키 규칙")
+    }
+}
+
+test "paths that lead out of the folder are refused" {
+    for p in ["", "/etc/x.md", "../x.md", "a/../x.md", ".git/x.md", "a//x.md"] { assert !is_inside(p) }
+    assert may_write("wiki/가.md") && !may_write("raw/a.md") && !may_write("RAW/a.md") && !may_write("a.txt")
+}

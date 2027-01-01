@@ -1,0 +1,47 @@
+# agent-LLMwiki (Vault Viewer)
+
+마크다운 폴더를 vault로 열어 노트와 그래프 맵으로 보여 주고, AI와 봇이 그 위키를 관리하게 하는 데스크톱 앱입니다. [Blood](https://github.com/anomalyco/blood) 0.0.30으로 만들었습니다.
+
+- 노트 보기, `[[링크]]`, 그래프 맵, 마지막 위치 기억
+- AI가 노트를 쓰고 다른 AI가 검사한 뒤, 사용자가 확인한 내용만 vault에 반영
+- Claude Code와 Codex는 구독 로그인으로, Claude API와 OpenAI 호환 API는 키로 연결
+- 봇마다 창, 역할, 아이콘, 스킬, 텔레그램 연결
+
+## 설치
+
+[Releases](../../releases)에서 받습니다.
+
+| | 파일 | 필요한 것 |
+|---|---|---|
+| macOS | `VaultViewer-mac-arm64.dmg` | Apple Silicon, macOS 15 이상 |
+| Windows | `VaultViewer-windows-x64-setup.exe` | 64비트 Windows 10 2004 이상 |
+
+두 파일 모두 개발자 인증서로 서명하지 않아 처음 열 때 경고가 나옵니다.
+
+- macOS: 앱을 응용 프로그램 폴더로 옮겨 한 번 연 다음, 시스템 설정 > 개인정보 보호 및 보안에서 "그래도 열기"를 누릅니다.
+- Windows: "Windows의 PC 보호" 창에서 추가 정보 > 실행을 누릅니다.
+
+AI 기능에는 [Claude Code](https://code.claude.com/docs/en/setup)나 [Codex](https://github.com/openai/codex) 또는 API 키가, 봇의 문서 도구에는 [uv](https://docs.astral.sh/uv/)가 필요합니다.
+
+## Windows에서 다른 점
+
+Blood의 Windows 지원은 아직 실험 단계입니다.
+
+- 음성 입력이 없습니다.
+- 봇이 MCP 서버를 쓰지 않습니다. 남이 만든 프로그램을 가둘 방법이 없기 때문입니다.
+- 같은 이유로 Claude 봇은 명령을 실행하지 않습니다. Word, Excel 같은 문서는 Codex 봇으로 만듭니다.
+- 봇 아이콘으로 HEIC와 WebP 그림은 쓸 수 없습니다.
+
+## 직접 빌드
+
+```sh
+blood check && blood test
+./make-app.sh dmg        # macOS
+```
+
+```powershell
+windows\build.ps1        # Windows
+windows\check.ps1        # 설치해서 시험
+```
+
+`later/kakaotalk`에는 지금은 뺀 카카오톡 연결이 정리되어 있습니다.

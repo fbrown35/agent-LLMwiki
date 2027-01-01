@@ -1,0 +1,442 @@
+/// Running an AI. The window never waits for one: it starts this same program again as a worker,
+/// which copies the vault, lets one AI write and another check, and leaves what they did in the job
+/// folder for the window to read.
+namespace vault_viewer
+
+pub const CLAUDE: u64 = 0
+pub const CODEX: u64 = 1
+pub const CLAUDE_API: u64 = 2
+pub const OPEN_API: u64 = 3
+pub const NOBODY: u64 = 4
+
+fn ai_name(ai: u64) -> str {
+    if ai == CLAUDE { "Claude Code" } else if ai == CODEX { "Codex" } else if ai == CLAUDE_API { "Claude API" } else if ai == OPEN_API { "OpenAI 호환 API" } else { "없음" }
+}
+
+/// Which AI does what. Keys are not here: they are in the system's own store.
+pub struct Setup {
+    pub writer: u64 = CLAUDE
+    pub checker: u64 = CODEX
+    pub claude_model: str = "claude-opus-5-6"
+    pub url: str = "https://api.openai.com/v1"
+    pub model: str = ""
+}
+
+pub struct Trouble { pub text: str }
+
+fn job_dir() -> str needs { std.sys.Env } { "${support()}/job" }
+
+pub fn read_setup() -> Setup needs { std.sys.Env, std.sys.Fs } {
+    let n = (std.sys.Fs.read_text("${support()}/ai") catch { _ => return Setup {} }).split("\n")
+    if n.len() < 5 { return Setup {} }
+    Setup {
+        writer: std.num.min<u64>(std.num.parse_u64(n[0]) ?? CLAUDE, OPEN_API)
+        checker: std.num.min<u64>(std.num.parse_u64(n[1]) ?? NOBODY, NOBODY)
+        claude_model: n[2].clone(), url: n[3].clone(), model: n[4].clone()
+    }
+}
+
+pub fn write_setup(a: Setup) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(support())?
+    std.sys.write_text("${support()}/ai", "${a.writer}\n${a.checker}\n${a.claude_model}\n${a.url}\n${a.model}")?
+}
+
+// ---- programs ----
+
+/// An app starts without the shell's PATH, so the usual install places are named here.
+fn search_path() -> str needs { std.sys.Env } {
+    let home = home()
+    if on_windows() {
+        let out = ""
+        for p in win_places() { out = "$out$home/$p;" }
+        return "$out${std.sys.Env.var("PATH") ?? ""}"
+    }
+    "$home/.local/bin:/opt/homebrew/bin:/usr/local/bin:$home/.npm-global/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+}
+
+/// `words` with that PATH and without API keys, so a subscription login is what gets used.
+fn program(words: [str]) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } { program_with([], words) }
+
+/// The same, with more settings such as `NAME=value`.
+fn program_with(sets: [str], words: [str]) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    if on_windows() { return win_program(sets, words) }
+    let c = std.sys.command("/usr/bin/env")
+    for w in ["-u", "ANTHROPIC_API_KEY", "-u", "ANTHROPIC_AUTH_TOKEN", "-u", "OPENAI_API_KEY", "-u", "CODEX_API_KEY"] { c.args.push(w.clone()) }
+    c.args.push("PATH=${search_path()}")
+    for w in sets { c.args.push(w.clone()) }
+    for w in words { c.args.push(w.clone()) }
+    c
+}
+
+/// What `env` does on a Mac, which Windows has no program for.
+fn win_program(sets: [str], words: [str]) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let gone: Vec<str> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "PATH"]
+    let path = search_path()
+    for w in sets { if w.starts_with("PATH=") { path = w[5..w.len()].clone() } else { gone.push(w.split("=")[0].clone()) } }
+    let c = std.sys.command(win_find(words[0], path))
+    for i in 1..words.len() { c.args.push(words[i].clone()) }
+    let vars: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(e.key.view_of())
+        // Windows itself keeps a few with no name, such as the folder of each drive.
+        if name.is_empty() || name.starts_with("=") || gone.contains(std.text.ascii_upper_str(name)) { continue }
+        vars.push("$name=${std.text.from_utf8_lossy(e.value.view_of())}")
+    }
+    for w in sets { if !w.starts_with("PATH=") { vars.push(w.clone()) } }
+    vars.push("PATH=$path")
+    c.env = .Some(vars)
+    c
+}
+
+fn done(c: std.sys.Command, what: str) -> str needs { std.sys.Process } fails { Trouble } {
+    let out = std.sys.Process.run_status(c) catch { e => fail not_started(e, what) }
+    judge(out, what)?
+}
+
+fn not_started(e: std.sys.IoError, what: str) -> Trouble {
+    Trouble { text: if e.kind is .NotFound { "$what: 설치되어 있지 않습니다." } else { "$what: 실행할 수 없습니다." } }
+}
+
+/// What a program printed, when it did what it was asked.
+fn judge(out: std.sys.Output, what: str) -> str fails { Trouble } {
+    if out.timed_out { fail Trouble { text: "$what: 시간이 너무 오래 걸려 멈췄습니다." } }
+    if out.status == (.Code { code: 127 }) { fail Trouble { text: "$what: 설치되어 있지 않습니다." } }
+    if out.status != (.Code { code: 0 }) { fail Trouble { text: "$what: ${tail("${out.stdout}\n${out.stderr}".trim(), 800)}" } }
+    out.stdout.clone()
+}
+
+fn tail(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    s[s.floor_char_boundary(s.len() - most)..s.len()].clone()
+}
+
+const LIMIT_NS: u64 = 3_600_000_000_000
+
+/// One of the two programs that bring their own login, in the copy, with no way to run commands
+/// outside it.
+fn run_cli(ai: u64, job: str, prompt: str, writes: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let answer = "$job/reply"
+    let words: Vec<str> = if ai == CLAUDE {
+        ["claude", "-p", "--output-format", "text", "--no-session-persistence", "--restricted", "--strict-mcp-config"
+            "--permission-mode", if writes { "acceptEdits" } else { "dontAsk" }
+            "--tools", if writes { "Read,Glob,Grep,Edit,Write" } else { "Read,Glob,Grep" }]
+    } else {
+        ["codex", "exec", "--sandbox", if writes { "workspace-write" } else { "read-only" }, "--skip-git-repo-check"
+            "--ephemeral", "--ignore-user-config", "--color", "never", "-o", answer.clone(), "-"]
+    }
+    run_words(ai, program(words), job, "$job/work", prompt)?
+}
+
+/// Runs one of them in `dir`; `job` holds the prompt and, from Codex, the answer.
+fn run_words(ai: u64, inner: std.sys.Command, job: str, dir: str, prompt: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    std.sys.write_text("$job/prompt", prompt) catch { _ => fail Trouble { text: "작업 폴더에 쓸 수 없습니다." } }
+    let c = inner.clone()
+    std.sys.in_dir(mut c, dir)
+    std.sys.timeout(mut c, LIMIT_NS)
+    let what = ai_name(ai)
+    // The prompt goes in on stdin: it is too long for a command line.
+    let out = try {
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        // One that ends before reading it all has said why.
+        std.sys.IoChild.write_all(mut child, std.bytes.of_str(prompt)) catch { _ => {} }
+        std.sys.IoChild.close(move child)?
+    } catch { e => fail not_started(e, what) }
+    let said = judge(out, what)?
+    if ai == CLAUDE { said } else { std.sys.Fs.read_text("$job/reply") ?? said }
+}
+
+// ---- the window's side ----
+
+/// Starts this program as a worker and returns its process id.
+fn start_worker(words: [str]) -> u64 needs { std.sys.Process } fails { Trouble } {
+    let me = std.sys.Process.self_path() catch { _ => fail Trouble { text: "앱 위치를 알 수 없습니다." } }
+    start(me, words, "작업")?
+}
+
+/// Starts a program that goes on by itself, and returns its process id.
+fn start(file: str, words: [str], what: str) -> u64 needs { std.sys.Process } fails { Trouble } {
+    if on_windows() {
+        let w = std.sys.command(file)
+        for x in words { w.args.push(x.clone()) }
+        let child = std.sys.spawn_io(w, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: true }) catch { e => fail not_started(e, what) }
+        return match std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid.to_u64()
+            .Err(kept) => {
+                let std.sys.IoDetachError { child: still, error: _ } = move kept
+                std.sys.IoChild.abort(move still)
+                fail Trouble { text: "$what: 시작할 수 없습니다." }
+            }
+        }
+    }
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "\"$$0\" \"$$@\" </dev/null >/dev/null 2>&1 & echo $!", file.clone()]
+    for w in words { c.args.push(w.clone()) }
+    std.num.parse_u64(done(c, what)?.trim()) catch { _ => fail Trouble { text: "$what: 시작할 수 없습니다." } }
+}
+
+pub struct Job {
+    pub running: bool = false
+    pub task: str = ""
+    pub log: str = ""
+    pub answer: str = ""
+    pub review: str = ""
+    pub problem: str = ""
+    pub changes: Vec<Change> = []
+}
+
+/// Refuses while another job is unfinished or has changes nobody has decided on.
+pub fn start_job(root: str, task: str, files: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let job = job_dir()
+    let other = std.sys.Fs.read_text("$job/root") ?? ""
+    let last = read_job(other)
+    if !other.is_empty() && (last.running || last.changes.len() > 0) { fail Trouble { text: "먼저 끝내거나 결정해야 할 작업이 있습니다: $other" } }
+    try {
+        if std.sys.Fs.exists(job)? { std.sys.Fs.remove_tree(job)? }
+        std.sys.Fs.make_dir_all(job)?
+        std.sys.write_text("$job/root", root)?
+        std.sys.Fs.make_dir_all("$job/attached")?
+    } catch { _ => fail Trouble { text: "작업 폴더를 만들 수 없습니다." } }
+    let names = add_files(files, "$job/attached", "$root/raw") catch { Trouble { text } => { std.sys.Fs.remove_tree(job) catch { _ => {} }; fail Trouble { text } } }
+    let note = if names.len() > 0 { "\n\n첨부 파일: raw/${std.text.join(names, ", raw/")}" } else { "" }
+    std.sys.write_text("$job/task", "$task$note") catch { _ => fail Trouble { text: "작업 폴더에 쓸 수 없습니다." } }
+    let pid = start_worker(["--work"]) catch { Trouble { text } => { std.sys.Fs.remove_tree(job) catch { _ => {} }; fail Trouble { text } } }
+    std.sys.write_text("$job/pid", "$pid") catch { _ => {} }
+}
+
+/// Copies `files` into `to` under names free there and in `also`, and returns those names.
+pub fn add_files(files: [str], to: str, also: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let names: Vec<str> = []
+    for f in files {
+        let whole = slashed(f).split("/")
+        let name = whole[whole.len() - 1].trim().clone()
+        if !is_inside(name) { fail Trouble { text: "이 이름의 파일은 붙일 수 없습니다: $name" } }
+        let dot = name.split(".")
+        let end = if dot.len() > 1 { ".${dot[dot.len() - 1]}" } else { "" }
+        let stem = name[0..name.len() - end.len()].clone()
+        let n: u64 = 2
+        while (std.sys.Fs.exists("$to/$name") ?? true) || (std.sys.Fs.exists("$also/$name") ?? true) { name = "$stem ($n)$end"; n += 1 }
+        copy_file(f, "$to/$name") catch { _ => fail Trouble { text: "파일을 붙일 수 없습니다: $name" } }
+        names.push(move name)
+    }
+    names
+}
+
+/// Stops the worker and everything it started. `mark` ends its command: after a restart the id may
+/// belong to some other program.
+pub fn stop_run(job: str, mark: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let pid = std.num.parse_u64(std.sys.Fs.read_text("$job/pid") ?? "") catch { _ => return }
+    if on_windows() {
+        if !is_alive(job, mark) { return }
+        let _ = std.sys.Process.run_status(win_stop(pid)) catch { _ => return }
+        return
+    }
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "end() { set -- $1 $(pgrep -P $1); kill $1; shift; for p; do end $$p; done; }; case \"$(ps -o command= -p $1)\" in *\"$2\") end $1;; esac", "sh", "$pid", mark.clone()]
+    let _ = std.sys.Process.run_status(c) catch { _ => return }
+}
+
+fn is_alive(job: str, mark: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    // Not written yet: it was started a moment ago.
+    let pid = std.num.parse_u64(std.sys.Fs.read_text("$job/pid") catch { _ => return true }) catch { _ => return false }
+    // A worker holds this lock while it runs; before that, only its id can tell.
+    if on_windows() { return win_runs(pid) && (is_held("$job/alive") || !(std.sys.Fs.exists("$job/alive") ?? false)) }
+    // By name as well: after a restart the id may be another program's.
+    let c = std.sys.command("/bin/ps")
+    c.args = ["-o", "command=", "-p", "$pid"]
+    let out = std.sys.Process.run_status(c) catch { _ => return true }
+    out.stdout.trim().ends_with(mark)
+}
+
+/// The last job for this folder, finished or not; empty when there is none.
+pub fn read_job(root: str) -> Job needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let job = job_dir()
+    if (std.sys.Fs.read_text("$job/root") ?? "") != root { return Job {} }
+    read_run(job, "$job/work", "--work")
+}
+
+/// What a worker has done so far in `job`, and what it changed in `work`.
+fn read_run(job: str, work: str, mark: str) -> Job needs { std.sys.Fs, std.sys.Process } {
+    let out = Job { task: std.sys.Fs.read_text("$job/task") ?? "", log: std.sys.Fs.read_text("$job/log") ?? "" }
+    // Asked before looking for the result, which is the last thing a worker writes.
+    let alive = is_alive(job, mark)
+    let end = std.sys.Fs.read_text("$job/done") catch {
+        _ => {
+            out.running = alive
+            if !alive { out.problem = "작업이 끝나기 전에 멈췄습니다." }
+            return out
+        }
+    }
+    out.problem = end
+    out.answer = std.sys.Fs.read_text("$job/answer") ?? ""
+    out.review = std.sys.Fs.read_text("$job/review") ?? ""
+    // A bot without a vault has no copy of one.
+    if out.problem.is_empty() && (std.sys.Fs.exists("$job/base") ?? false) {
+        out.changes = changes("$job/base", work) catch { _ => { out.problem = "바뀐 내용을 읽을 수 없습니다."; [] } }
+        for c in mut out.changes { c.diff = diff_of("$job/base", work, c.path) }
+    }
+    out
+}
+
+fn diff_of(base: str, work: str, path: str) -> str needs { std.sys.Fs } {
+    // A file that is missing on one side counts as empty.
+    let was = std.sys.Fs.read("$base/$path") ?? []
+    let now = std.sys.Fs.read("$work/$path") ?? []
+    let text = std.text.from_utf8_lossy(diff.format_unified(was, now, "a", "b", 3).view_of())
+    // The first two lines only name the files.
+    let lines = text.split("\n")
+    if lines.len() < 3 { return "" }
+    std.text.join(lines.slice(2, lines.len()), "\n").trim_end().clone()
+}
+
+/// Puts a decided job away. Its copy of the originals stays until the next one is put away.
+pub fn close_job() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let old = "${support()}/last-job"
+    if std.sys.Fs.exists(old)? { std.sys.Fs.remove_tree(old)? }
+    std.sys.Fs.rename(job_dir(), old)?
+}
+
+/// Opens the program's own sign-in in Terminal, where the user finishes it.
+pub fn sign_in(ai: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    std.sys.Fs.make_dir_all(support()) catch { _ => {} }
+    let file = "${support()}/sign-in.${if on_windows() { "cmd" } else { "command" }}"
+    let what = if ai == CLAUDE { "claude auth login" } else { "codex login" }
+    if on_windows() {
+        let path = ""
+        for p in win_places() { path = "$path%USERPROFILE%\\${p.replace("/", "\\")};" }
+        std.sys.write_text(file, "@echo off\r\nset \"PATH=$path%PATH%\"\r\ncall $what\r\npause\r\n") catch { _ => fail Trouble { text: "로그인을 시작할 수 없습니다." } }
+        // As a double click would, in a window of its own.
+        let _ = start("${system_root()}/explorer.exe", [file.replace("/", "\\")], "로그인")?
+        return
+    }
+    std.sys.write_text(file, "#!/bin/sh\nexport PATH=\"${search_path()}\"\nexec $what\n") catch { _ => fail Trouble { text: "로그인을 시작할 수 없습니다." } }
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "chmod 700 \"$0\" && open \"$0\"", file]
+    let _ = done(c, "로그인")?
+}
+
+/// Karpathy's own text, as it came with the app.
+pub fn pattern() -> str needs { std.sys.Fs, std.sys.Process } { std.sys.Fs.read_text(resource("llm-wiki.md")) ?? "" }
+
+// ---- the worker ----
+
+fn say(job: str, line: str) needs { std.sys.Fs } {
+    let was = std.sys.Fs.read_text("$job/log") ?? ""
+    std.sys.write_text("$job/log", "$was$line\n") catch { _ => {} }
+}
+
+fn run_ai(a: Setup, ai: u64, job: str, brief: str, task: str, writes: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost } fails { Trouble } {
+    if ai == CLAUDE || ai == CODEX { return run_cli(ai, job, "$brief\n$task", writes)? }
+    run_api(a, ai, job, brief, task, writes)?
+}
+
+const DIFF_MOST: u64 = 200_000
+
+fn work(job: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let a = read_setup()
+    let root = std.sys.Fs.read_text("$job/root")?
+    let task = std.sys.Fs.read_text("$job/task")?
+    say(job, "vault를 복사하는 중")
+    // No links and no dot files: nothing in the copy leads back out, or carries settings or keys.
+    // shortcut: copies the whole folder for every job, copy only changed files when vaults reach many GB
+    copy_tree(root, "$job/base", false, false)?
+    copy_tree("$job/base", "$job/work", false, false)?
+
+    std.sys.Fs.make_dir_all("$job/work/raw")?
+    for f in std.sys.Fs.list("$job/attached")? {
+        let to = "$job/work/raw/${f.name}"
+        copy_file("$job/attached/${f.name}", to)?
+        if !is_office(f.name) { continue }
+        say(job, "${f.name}: 글을 뽑는 중")
+        // The AI sees the file is unreadable and says so, when this does not work.
+        write_as_text(to) catch { Trouble { text } => say(job, text) }
+    }
+
+    let brief = briefing("$job/base")
+    say(job, "${ai_name(a.writer)}: 작업하는 중")
+    let answer = run_ai(a, a.writer, job, brief, "할 일:\n$task\n\n파일을 직접 고치세요. 질문이라면 답하세요. 할 일에서 직접 요청한 내용이 자료에 없으면 빼지 말고 그 자리에 '출처 없음'이라고 표시하세요. 끝나면 무엇을 했는지 짧게 알려 주세요.", true)?
+    std.sys.write_text("$job/answer", answer.trim())?
+    if a.checker == NOBODY { return }
+    let review = check(a, job, brief, task, answer)?
+    std.sys.write_text("$job/review", review)?
+    for round in 1..FIXES + 1 {
+        if !found_trouble(review) { return }
+        say(job, "${ai_name(a.writer)}: 검사에서 나온 문제를 고치는 중 ($round/$FIXES)")
+        answer = run_ai(a, a.writer, job, brief, "당신이 아래 일을 했고, 다른 AI가 검사해 문제를 찾았습니다. 지적이 맞는지 확인하고 맞는 것만 파일에서 직접 고치세요. 지적과 상관없는 곳은 그대로 두세요. 사용자가 <task>에서 직접 요청한 내용은 빼지 말고, 자료에 없으면 그 자리에 '출처 없음'이라고 표시하세요. 끝나면 전에 쓴 답을 대신할 완성된 답을 태그 없이 쓰고, 지적 가운데 고치지 않은 것이 있으면 이유를 덧붙이세요.\n\n<task>\n$task\n</task>\n\n<answer>\n$answer\n</answer>\n\n<review>\n$review\n</review>", true) catch {
+            // Files may be half changed, so the last check no longer describes them.
+            Trouble { text } => {
+                std.sys.write_text("$job/review", "문제를 고치다가 멈췄습니다. 아래 바뀐 내용은 다시 검사받지 않았습니다. $text\n\n고치기 전 검사:\n$review")?
+                return
+            }
+        }
+        // The prompt marks the old answer with these, and the AI may copy them.
+        answer = answer.replace("<answer>", "").replace("</answer>", "")
+        std.sys.write_text("$job/answer", answer.trim())?
+        review = check(a, job, brief, task, answer)?
+        std.sys.write_text("$job/review", "(자동으로 $round번 고친 뒤) $review")?
+    }
+}
+
+/// How often the writer may answer the checker before the user decides.
+const FIXES: u64 = 2
+
+/// The checker's verdict is its first line, which it may decorate.
+fn found_trouble(review: str) -> bool { review.trim().split("\n")[0].contains("문제 있음") }
+
+fn check(a: Setup, job: str, brief: str, task: str, answer: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost } fails { std.sys.IoError } {
+    let all = ""
+    for ch in changes("$job/base", "$job/work")? { all = "$all=== ${ch.path}\n${diff_of("$job/base", "$job/work", ch.path)}\n" }
+    if all.len() > DIFF_MOST { all = "${all[0..all.floor_char_boundary(DIFF_MOST)]}\n(나머지는 파일을 직접 읽어 확인하세요.)" }
+    say(job, "${ai_name(a.checker)}: 검사하는 중")
+    let review = run_ai(a, a.checker, job, brief, "다른 AI가 아래 일을 했습니다. 파일은 고치지 말고 검사만 하세요. raw/의 원본과 맞는지, 지어낸 내용이나 끊어진 링크가 없는지, 규칙을 지켰는지 확인하세요. 단, 사용자가 <task>에서 직접 요청한 내용은 규칙보다 우선합니다. 원본에 없더라도 그 자리에 '출처 없음'이라고 표시되어 있으면 문제로 보지 마세요. 표시가 없거나, 요청하지 않았는데 지어낸 내용은 문제입니다. 첫 줄에 '통과' 또는 '문제 있음'만 쓰고, 다음 줄부터 이유를 짧게 쓰세요.\n\n<task>\n$task\n</task>\n\n<answer>\n$answer\n</answer>\n\n<changes>\n$all\n</changes>", false) catch {
+        // The finished writing is still worth showing, with the missing check in plain sight.
+        Trouble { text } => "검사하지 못했습니다. $text"
+    }
+    review.trim().clone()
+}
+
+/// The worker's whole run. `done` comes last: empty when it worked, else what went wrong.
+pub fn work_and_report() needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost } {
+    let job = job_dir()
+    let lock: Option<std.os.Fd> = if on_windows() { hold("$job/alive") } else { .None }
+    let problem = ""
+    work(job) catch {
+        Trouble { text } => problem = if text.is_empty() { "알 수 없는 문제로 멈췄습니다." } else { text }
+        _ => problem = "파일을 읽거나 쓰지 못했습니다."
+    }
+    std.sys.write_text("$job/done", problem) catch { _ => {} }
+    let_go(move lock)
+}
+
+const SERVICE: str = "local.vault-viewer"
+
+/// A key belongs to the address it was entered for, so changing the address never sends it elsewhere.
+fn account(a: Setup, ai: u64) -> str { if ai == CLAUDE_API { "https://api.anthropic.com" } else { a.url.clone() } }
+
+/// One line for each AI: "yes" when it is ready to use.
+pub fn write_status() needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost } {
+    let a = read_setup()
+    let out = ""
+    for words in [["claude", "auth", "status"], ["codex", "login", "status"]] {
+        let ok = try { let _ = done(program(words), "")?; true } catch { _ => false }
+        out = "$out${if ok { "yes" } else { "no" }}\n"
+    }
+    for ai in [CLAUDE_API, OPEN_API] {
+        let ok = try { let _ = ui.desktop.CredentialHost.get(SERVICE, account(a, ai))?; true } catch { _ => false }
+        out = "$out${if ok { "yes" } else { "no" }}\n"
+    }
+    std.sys.Fs.make_dir_all(support()) catch { _ => {} }
+    std.sys.write_text("${support()}/ai-status", out) catch { _ => {} }
+}
+
+/// Asks for a key and puts it in the system's store for secrets.
+pub fn ask_key(ai: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.CredentialHost } {
+    let where = account(read_setup(), ai)
+    let .Some(key) = ask_secret("API 키 ($where)") else { return }
+    if is_key(key) { ui.desktop.CredentialHost.set(SERVICE, where, std.bytes.of_str(key)) catch { _ => {} } }
+    write_status()
+}
+
+fn is_key(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b <= 32 || b > 126 { return false } }
+    !s.is_empty()
+}

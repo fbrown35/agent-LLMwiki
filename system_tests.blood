@@ -1,0 +1,66 @@
+namespace vault_viewer
+
+test "a copy leaves out dot files at every level, and can keep what is there" {
+    provide { std.sys.MemFs } {
+        for f in ["a.md", ".obsidian/x", "sub/b.md", "sub/.git/c"] {
+            std.sys.Fs.make_dir_all(std.path.parent("/from/$f")?)?
+            std.sys.write_text("/from/$f", "new")?
+        }
+        copy_tree("/from", "/to", false, false)?
+        for f in ["a.md", "sub/b.md"] { assert std.sys.Fs.read_text("/to/$f")? == "new" }
+        for f in [".obsidian", "sub/.git"] { assert !std.sys.Fs.exists("/to/$f")? }
+        std.sys.write_text("/to/a.md", "mine")?
+        copy_tree("/from", "/to", true, true)?
+        assert std.sys.Fs.read_text("/to/a.md")? == "mine"
+        assert std.sys.Fs.exists("/to/.obsidian/x")?
+    }
+}
+
+test "a difference shows the changed lines, also for a new and a removed note" {
+    provide { std.sys.MemFs } {
+        for d in ["/was", "/now"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/was/a.md", "one\ntwo\n")?
+        std.sys.write_text("/now/a.md", "one\nthree\n")?
+        std.sys.write_text("/was/gone.md", "old\n")?
+        std.sys.write_text("/now/new.md", "fresh\n")?
+        assert diff_of("/was", "/now", "a.md") == "@@ -1,2 +1,2 @@\n one\n-two\n+three"
+        assert diff_of("/was", "/now", "new.md").ends_with("\n+fresh")
+        assert diff_of("/was", "/now", "gone.md").ends_with("\n-old")
+    }
+}
+
+test "on Windows a program is the first of its name in the path" {
+    provide { std.sys.MemFs } {
+        for d in ["/b", "/c"] { std.sys.Fs.make_dir_all(d)?; std.sys.write_text("$d/uv.exe", "")? }
+        assert win_find("uv", "/a;;/b;/c") == "/b/uv.exe"
+        assert win_find("codex", "/a;/b") == "codex"
+    }
+}
+
+test "a program started by itself goes on until it is stopped" {
+    provide { std.sys.Host } {
+        let pid = if on_windows() {
+            start("${system_root()}/System32/ping.exe", ["-n", "60", "127.0.0.1"], "시험") catch { Trouble { text: _ } => { assert false; 0u64 } }
+        } else {
+            start("/bin/sleep", ["60"], "시험") catch { Trouble { text: _ } => { assert false; 0u64 } }
+        }
+        assert win_runs(pid)
+        std.sys.Process.kill(pid, 15) catch { _ => assert false }
+        let n: u64 = 0
+        while win_runs(pid) && n < 100 { std.sys.Clock.sleep(std.time.millis(20)); n += 1 }
+        assert !win_runs(pid)
+    }
+}
+
+test "a lock is seen while it is held and not after" {
+    provide { std.sys.Host } {
+        let file = "${slashed(std.sys.Env.var(if on_windows() { "TEMP" } else { "TMPDIR" }) ?? "/tmp")}/vault-viewer-lock-${std.sys.Process.pid()}"
+        assert !is_held(file)
+        let lock = hold(file)
+        assert !(lock is .None)
+        assert is_held(file)
+        let_go(move lock)
+        assert !is_held(file)
+        std.sys.Fs.remove(file)?
+    }
+}

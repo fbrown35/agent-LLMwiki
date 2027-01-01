@@ -1,0 +1,67 @@
+namespace vault_viewer
+
+/// A finished job for /v, waiting for a decision.
+fn waiting() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let job = job_dir()
+    for dir in ["/v", "$job/base"] { put("$dir/AGENTS.md", "rules")?; put("$dir/A.md", "old")? }
+    put("$job/work/AGENTS.md", "rules")?
+    put("$job/work/A.md", "new")?
+    put("$job/work/B.md", "[[A]]")?
+    put("$job/root", "/v")?
+    put("$job/task", "정리")?
+    put("$job/review", "통과")?
+    put("$job/done", "")?
+    let s = State {}
+    let _ = load(mut s, "/v")
+    desk_step(mut s, .ShowAi)
+    s
+}
+
+test "nothing reaches the vault until the changes are accepted" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = waiting()?
+        assert s.ready && !s.job.running && s.job.changes.len() == 2
+        assert std.sys.Fs.read_text("/v/A.md")? == "old"
+        desk_step(mut s, .Accept)
+        assert std.sys.Fs.read_text("/v/A.md")? == "new"
+        assert s.job.changes.len() == 0
+        assert s.vault is .Some(v) && v.notes.len() == 3
+    }
+}
+
+test "discarding leaves the vault alone, and an undecided job is not replaced" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = waiting()?
+        let refused = false
+        start_job("/other", "x", []) catch { Trouble { .. } => refused = true }
+        assert refused && read_job("/v").changes.len() == 2
+        desk_step(mut s, .Discard)
+        assert std.sys.Fs.read_text("/v/A.md")? == "old" && !std.sys.Fs.exists("/v/B.md")?
+        assert s.job.changes.len() == 0
+    }
+}
+
+test "the AI screen draws, and a SOUL.md changed outside is kept beside the edited one" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = waiting()?
+        let w = ui.Scene.open<Msg>(1024, 900.0, 2400.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        put("/v/SOUL.md", "outside")?
+        let old = move s.soul
+        s.soul = .None
+        if move old is .Some(soul) { s.soul = .Some(Soul { doc: move soul.doc, pane: soul.pane, saved: "was" }) }
+        assert is_dirty(s)
+        desk_step(mut s, .SaveSoul)
+        assert std.sys.Fs.read_text("/v/SOUL.md")? == "outside"
+        assert std.sys.Fs.read_text("/v/SOUL (앱에서 편집).md")? == SOUL
+    }
+}
+
+test "only the checker's first line decides whether the writer goes again" {
+    for bad in ["문제 있음\n- 링크", "\n**문제 있음**\n이유"] { assert found_trouble(bad) }
+    for good in ["통과\n전에는 문제 있음", "검사하지 못했습니다. 시간", ""] { assert !found_trouble(good) }
+}

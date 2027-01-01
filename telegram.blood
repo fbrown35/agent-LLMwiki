@@ -1,0 +1,185 @@
+/// A bot's Telegram side: a worker that waits for messages while the app is open. It serves one
+/// chat, the one that sent the code shown in the app.
+namespace vault_viewer
+
+const TELEGRAM: str = "https://api.telegram.org"
+
+/// The link as the window shows it. `name` is empty until the token has been checked.
+pub struct Link { pub name: str = "", pub code: str = "", pub chat: str = "", pub problem: str = "" }
+
+pub fn read_link(dir: str) -> Link needs { std.sys.Fs } {
+    let n = (std.sys.Fs.read_text("$dir/telegram") ?? "\n\n\n").split("\n")
+    if n.len() < 4 { return Link {} }
+    Link { name: n[0].clone(), code: n[1].clone(), chat: n[2].clone(), problem: n[3].clone() }
+}
+
+fn write_link(dir: str, a: Link) needs { std.sys.Fs } {
+    std.sys.write_text("$dir/telegram", "${a.name}\n${a.code}\n${a.chat}\n${a.problem.replace("\n", " ")}") catch { _ => {} }
+}
+
+fn link_account(id: u64) -> str { "telegram-$id" }
+
+fn token_of(id: u64) -> Option<str> needs { ui.desktop.CredentialHost } {
+    let secret = ui.desktop.CredentialHost.get(SERVICE, link_account(id)) catch { _ => return .None }
+    .Some(std.text.from_utf8(secret) catch { _ => return .None })
+}
+
+/// Runs curl on `where` under the bot's address. The token is part of that address, so it travels in
+/// the environment like any key.
+fn reach(token: str, where: str, more: [str], what: str) -> str needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    let c = curl()
+    c.env = .Some(secret_env(token))
+    c.args = ["-qsS", "--max-time", "120", "--variable", "%VAULT_KEY", "--expand-url", "$TELEGRAM/$where"]
+    for m in more { c.args.push(m.clone()) }
+    done(c, what)?
+}
+
+fn call(token: str, method: str, more: [str]) -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    let text = reach(token, "bot{{VAULT_KEY}}/$method", more, "텔레그램")?
+    let v = std.json.Value.parse(text) catch { _ => fail Trouble { text: "텔레그램의 답을 읽을 수 없습니다." } }
+    let ok = if v.get_view("ok") is .Some(x) { x.as_bool() ?? false } else { false }
+    if !ok { fail Trouble { text: "텔레그램: ${field(v, "description")}" } }
+    v
+}
+
+/// Asks for the token in the system's hidden-text dialog, checks it, and makes the pairing code.
+pub fn ask_token(id: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, ui.desktop.CredentialHost } {
+    let dir = bot_dir(id)
+    let .Some(token) = ask_secret("BotFather가 준 텔레그램 봇 토큰") else { return }
+    if !is_key(token) { write_link(dir, Link { problem: "토큰이 올바르지 않습니다." }); return }
+    let me = call(token, "getMe", []) catch { Trouble { text } => { write_link(dir, Link { problem: text }); return } }
+    let name = if me.get_view("result") is .Some(r) { field(r, "username") } else { "" }
+    ui.desktop.CredentialHost.set(SERVICE, link_account(id), std.bytes.of_str(token)) catch { _ => { write_link(dir, Link { problem: "${safe_name()}에 저장할 수 없습니다." }); return } }
+    let code = ""
+    for b in std.sys.Random.bytes(8) catch { _ => { write_link(dir, Link { problem: "연결 번호를 만들 수 없습니다." }); return } } { code = "$code${b % 10}" }
+    write_link(dir, Link { name, code })
+}
+
+pub fn forget_token(id: u64) needs { ui.desktop.CredentialHost } {
+    ui.desktop.CredentialHost.delete(SERVICE, link_account(id)) catch { _ => {} }
+}
+
+fn send(token: str, chat: str, text: str) needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    for part in pieces(text) { let _ = call(token, "sendMessage", ["--data-urlencode", "chat_id=$chat", "--data-urlencode", "text=$part"])? }
+}
+
+const MESSAGE_MOST: u64 = 4000
+
+/// A message holds 4096 characters, and no character is shorter than a byte.
+pub fn pieces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = if text.len() - from <= MESSAGE_MOST { text.len() } else { text.floor_char_boundary(from + MESSAGE_MOST) }
+        if !text[from..to].trim().is_empty() { out.push(text[from..to].clone()) }
+        from = to
+    }
+    out
+}
+
+/// What a message means: who sent it, what it says, and the file with it.
+pub struct Mail { pub chat: str, pub text: str, pub file: str, pub file_name: str }
+
+/// `.None` for anything but a private message.
+pub fn read_mail(update: std.json.Value) -> Option<Mail> {
+    let m = update.get_view("message")?
+    let chat = m.get_view("chat")?
+    if field(chat, "type") != "private" { return .None }
+    let id = chat.get_view("id")?.encode()
+    let text = "${field(m, "text")}${field(m, "caption")}"
+    if m.get_view("document") is .Some(d) {
+        let name = field(d, "file_name").replace("/", "_")
+        return .Some(Mail { chat: id, text, file: field(d, "file_id"), file_name: if is_inside(name) { name } else { "file" } })
+    }
+    if m.get_view("photo") is .Some(sizes) && sizes.len() > 0 {
+        // The last one is the largest.
+        let p = sizes.at_view(sizes.len() - 1)?
+        return .Some(Mail { chat: id, text, file: field(p, "file_id"), file_name: "photo.jpg" })
+    }
+    .Some(Mail { chat: id, text, file: "", file_name: "" })
+}
+
+fn serve(id: u64, token: str, m: Mail) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let dir = bot_dir(id)
+    let a = read_link(dir)
+    if a.chat.is_empty() {
+        if a.code.is_empty() || m.text.trim() != a.code { send(token, m.chat, "앱의 봇 창에 보이는 8자리 번호를 보내 주세요.")?; return }
+        write_link(dir, Link { name: a.name.clone(), chat: m.chat.clone() })
+        send(token, m.chat, "연결했습니다. 이제 할 일을 보내 주세요. 파일도 보낼 수 있습니다.")?
+        return
+    }
+    // Anyone can write to a bot; only its owner gets an answer.
+    if m.chat != a.chat { return }
+    if m.text.is_empty() && m.file.is_empty() { send(token, m.chat, "글과 파일만 받을 수 있습니다.")?; return }
+    let files: Vec<str> = []
+    if !m.file.is_empty() {
+        let got = call(token, "getFile", ["--data-urlencode", "file_id=${m.file}"])?
+        let path = if got.get_view("result") is .Some(r) { field(r, "file_path") } else { "" }
+        if !is_inside(path) || !is_plain(path) { fail Trouble { text: "파일을 받을 수 없습니다." } }
+        std.sys.Fs.make_dir_all("$dir/inbox") catch { _ => fail Trouble { text: "파일을 받을 수 없습니다." } }
+        let to = "$dir/inbox/${m.file_name}"
+        let _ = reach(token, "file/bot{{VAULT_KEY}}/$path", ["-f", "-o", to.clone()], "파일 받기")?
+        files.push(move to)
+    }
+    start_bot(id, if m.text.is_empty() { "이 파일을 살펴봐 주세요." } else { m.text.clone() }, files)?
+    for f in files { std.sys.Fs.remove(f) catch { _ => {} } }
+    send(token, m.chat, "시작했습니다.")?
+    let job = read_bot(id)
+    while job.running { std.sys.Clock.sleep(std.time.seconds(2)); job = read_bot(id) }
+    if !job.problem.is_empty() { send(token, m.chat, job.problem)?; return }
+    send(token, m.chat, job.answer)?
+    for name in (std.sys.Fs.read_text("$dir/made") ?? "").split("\n") {
+        if name.is_empty() { continue }
+        let path = "$dir/space/out/$name".replace("\\", "\\\\").replace("\"", "\\\"")
+        let _ = call(token, "sendDocument", ["--form-string", "chat_id=${m.chat}", "-F", "document=@\"$path\""]) catch { Trouble { text } => { send(token, m.chat, "$name: $text")?; continue } }
+    }
+    for note in left_over(id, job) { send(token, m.chat, note)? }
+}
+
+/// What a finished job leaves for the user to decide in the app.
+fn left_over(id: u64, job: Job) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    if job.changes.len() > 0 { out.push("vault에서 바꿀 노트가 ${job.changes.len()}개 있습니다. 앱의 봇 창에서 확인하고 반영해 주세요.") }
+    if wanted(id) is .Some(both) { let (s, _) = both; out.push("${s.name}을(를) 쓰려면 앱의 봇 창에서 허락해 주세요.") }
+    out
+}
+
+fn app_runs(app: u64) -> bool needs { std.sys.Process } {
+    if on_windows() { return win_runs(app) }
+    let ps = std.sys.command("/bin/ps")
+    ps.args = ["-p", "$app"]
+    let there = std.sys.Process.run_status(ps) catch { _ => return false }
+    there.status == (.Code { code: 0 })
+}
+
+/// Waits for messages until the app that started it, process `app`, is gone or the link is cut.
+pub fn answer_telegram(id: u64, app: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost } {
+    let dir = bot_dir(id)
+    let .Some(token) = token_of(id) else { return }
+    if !on_windows() { wait_mail(id, app, token); return }
+    // One worker to a bot: two would answer each message twice.
+    let lock = hold("$dir/telegram-alive")
+    if !(lock is .None) { wait_mail(id, app, token) }
+    let_go(move lock)
+}
+
+fn wait_mail(id: u64, app: u64, token: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = bot_dir(id)
+    // Kept so that a message is never answered twice, even when the app quits during one.
+    let from = std.num.parse_u64(std.sys.Fs.read_text("$dir/offset") ?? "") ?? 0
+    loop {
+        if !app_runs(app) || read_link(dir).name.is_empty() { return }
+        let v = call(token, "getUpdates", ["-d", "timeout=20", "-d", "offset=$from", "-d", "allowed_updates=[\"message\"]"]) catch {
+            _ => { std.sys.Clock.sleep(std.time.seconds(5)); continue }
+        }
+        let .Some(list) = v.get_view("result") else { continue }
+        for i in 0..list.len() {
+            let .Some(u) = list.at_view(i) else { continue }
+            if u.get_view("update_id") is .Some(n) { from = (n.as_u64() ?? from) + 1; std.sys.write_text("$dir/offset", "$from") catch { _ => {} } }
+            let .Some(mail) = read_mail(u) else { continue }
+            // Cut while earlier messages were being answered.
+            if read_link(dir).name.is_empty() { return }
+            serve(id, token, mail) catch { Trouble { text } => if mail.chat == read_link(dir).chat { send(token, mail.chat, text) catch { _ => {} } } }
+        }
+    }
+}

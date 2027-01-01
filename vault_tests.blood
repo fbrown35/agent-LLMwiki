@@ -1,0 +1,75 @@
+namespace vault_viewer
+
+fn plain(p: Piece) -> str {
+    let out = ""
+    for c in p.cells { for s in c { out.push(s.text) } }
+    out
+}
+
+fn links(ps: Vec<Piece>) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for p in ps { for c in p.cells { for s in c { if s.link is .Some(t) { out.push(t) } } } }
+    out
+}
+
+test "opens a vault, skips dot folders and joins linked notes once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v/sub")?
+        std.sys.Fs.make_dir_all("/v/.obsidian")?
+        std.sys.write_text("/v/A.md", "# A\n[[b]] and [[sub/B|again]] and [[nope]] and [[A]]")?
+        std.sys.write_text("/v/sub/B.md", "back to [a](../A.md)")?
+        std.sys.write_text("/v/.obsidian/x.md", "hidden")?
+        std.sys.write_text("/v/pic.png", "x")?
+        let v = open_vault("/v")?
+        assert v.notes.len() == 2
+        assert v.notes[0].path == "A" && v.notes[1].path == "sub/B"
+        assert v.edges == [Edge { a: 0, b: 1 }]
+        assert v.skipped == 0
+    }
+}
+
+test "a note that is not UTF-8 is kept and counted" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.write("/v/bad.md", [0xffu8, 0xfeu8])?
+        let v = open_vault("/v")?
+        assert v.notes.len() == 1 && v.skipped == 1
+    }
+}
+
+test "link forms" {
+    let ix = index_notes(["Home", "topics/LLM Wiki"])
+    let ps = parse_note(ix, "topics", "[[llm wiki#Intro|소개]] ![[Home]] [x](LLM%20Wiki.md) [h](../Home.md#top) [w](https://a.b) [[gone]]")
+    assert links(ps) == [Target.Note(1), Target.Note(0), Target.Note(1), Target.Note(0), Target.External, Target.Missing]
+    assert plain(ps[0]) == "소개 Home x h w gone"
+}
+
+test "code keeps its brackets, frontmatter links count" {
+    let ix = index_notes(["Home"])
+    let ps = parse_note(ix, "", "---\nup: \"[[Home]]\"\n---\n`[[Home]]`\n\n```\n[[Home]]\n```\n")
+    assert links(ps) == [Target.Note(0)]
+    assert plain(ps[1]) == "[[Home]]"
+    assert ps[2].shape == Shape.Code
+}
+
+test "unclosed frontmatter and unclosed link stay text" {
+    let ix = index_notes([])
+    assert plain(parse_note(ix, "", "a [[b")[0]) == "a [[b"
+    assert parse_note(ix, "", "---\n").len() == 1
+    assert parse_note(ix, "", "---\n---\nhi").len() == 2
+}
+
+test "Korean names match across composed and decomposed forms" {
+    assert fold("한글 É") == fold("한글 é")
+}
+
+test "lists and tables" {
+    let ix = index_notes(["Home"])
+    let ps = parse_note(ix, "", "- a\n  1. b\n- [x] c\n\n| h | i |\n|---|---|\n| [[Home\\|집]] | 2 |\n\nend")
+    assert ps[0].marker == "•" && ps[0].indent == 1
+    assert ps[1].marker == "1." && ps[1].indent == 2
+    assert ps[2].marker == "☑" && ps[2].indent == 1
+    assert ps[3].shape == Shape.Row { header: true }
+    assert plain(ps[4]) == "집2" && ps[4].cells[0][0].link == .Some(Target.Note(0))
+    assert ps[5].indent == 0
+}

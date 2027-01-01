@@ -1,0 +1,10 @@
+; What an MCP server may touch: it writes only in its bot's folder and its own store, cannot read
+; the rest of the home folder, and cannot reach the Keychain. NET=no also cuts the network.
+(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath (param "SPACE")) (subpath (param "STORE")) (subpath "/dev") (subpath "/private/var/folders"))
+(deny file-read-data (subpath (param "USER")))
+(allow file-read-data (subpath (param "SPACE")) (subpath (param "STORE")) (subpath (string-append (param "USER") "/.local/bin")) (subpath (string-append (param "USER") "/.local/share/uv/python")))
+(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))
+(if (equal? (param "NET") "no") (deny network*))

@@ -1,0 +1,98 @@
+/// Force-directed placement of notes, and the camera that looks at them.
+namespace vault_viewer
+
+@derive(Copy, Eq, Show)
+pub struct Pt { pub x: f32, pub y: f32 }
+
+/// Linked notes pull together, all notes push apart, and everything leans toward the middle.
+/// Starts from a fixed spiral, so the same vault always draws the same map.
+/// shortcut: compares every pair and blocks the window while it runs, move to a Barnes-Hut tree on a task past ~5000 notes.
+pub fn place(n: u64, edges: [Edge]) -> Vec<Pt> {
+    let at: Vec<Pt> = []
+    for i in 0..n {
+        let r = 30.0 * std.f32.sqrt(i.to_f32() + 0.5)
+        let turn = i.to_f32() * 2.399963
+        at.push(Pt { x: r * std.f32.cos(turn), y: r * std.f32.sin(turn) })
+    }
+    if n < 2 { return at }
+    let rounds = std.num.clamp<u64>(300000000 / (n * n), 30, 300)
+    let gap: f32 = 70.0
+    let push: Vec<Pt> = Vec.filled(n, Pt { x: 0.0, y: 0.0 })
+    for round in 0..rounds {
+        for i in 0..n { push[i] = Pt { x: -at[i].x * 0.5, y: -at[i].y * 0.5 } }
+        for i in 0..n {
+            for j in i + 1..n {
+                let dx = at[i].x - at[j].x
+                let dy = at[i].y - at[j].y
+                let f = gap * gap / std.f32.max(dx * dx + dy * dy, 1.0)
+                push[i] = Pt { x: push[i].x + dx * f, y: push[i].y + dy * f }
+                push[j] = Pt { x: push[j].x - dx * f, y: push[j].y - dy * f }
+            }
+        }
+        for e in edges {
+            let dx = at[e.a].x - at[e.b].x
+            let dy = at[e.a].y - at[e.b].y
+            let f = std.f32.sqrt(dx * dx + dy * dy) / gap
+            push[e.a] = Pt { x: push[e.a].x - dx * f, y: push[e.a].y - dy * f }
+            push[e.b] = Pt { x: push[e.b].x + dx * f, y: push[e.b].y + dy * f }
+        }
+        // Steps shrink to nothing, so the map settles instead of shaking.
+        let step = gap * (1.0 - round.to_f32() / rounds.to_f32())
+        for i in 0..n {
+            let len = std.f32.max(std.f32.sqrt(push[i].x * push[i].x + push[i].y * push[i].y), 0.001)
+            let k = std.f32.min(len, step) / len
+            at[i] = Pt { x: at[i].x + push[i].x * k, y: at[i].y + push[i].y * k }
+        }
+    }
+    at
+}
+
+const MIN_ZOOM: f32 = 0.03
+const MAX_ZOOM: f32 = 6.0
+
+/// `zoom` scales the map and `x`, `y` is the map point shown in the middle of the view.
+@derive(Copy, Eq, Show)
+pub struct Camera { pub x: f32 = 0.0, pub y: f32 = 0.0, pub zoom: f32 = 1.0 }
+
+pub fn Camera.to_view(c: Camera, p: Pt, w: f32, h: f32) -> Pt {
+    Pt { x: (p.x - c.x) * c.zoom + w / 2.0, y: (p.y - c.y) * c.zoom + h / 2.0 }
+}
+
+/// Zooms around the pointer: the map point under it stays under it.
+pub fn Camera.zoom_at(c: Camera, by: f32, at: Pt, w: f32, h: f32) -> Camera {
+    let zoom = std.f32.min(std.f32.max(c.zoom * by, MIN_ZOOM), MAX_ZOOM)
+    let dx = at.x - w / 2.0
+    let dy = at.y - h / 2.0
+    Camera { x: c.x + dx / c.zoom - dx / zoom, y: c.y + dy / c.zoom - dy / zoom, zoom }
+}
+
+/// The camera that shows the whole map.
+pub fn fit(at: [Pt], w: f32, h: f32) -> Camera {
+    if at.len() == 0 { return Camera {} }
+    let lo = at[0]
+    let hi = at[0]
+    for p in at {
+        lo = Pt { x: std.f32.min(lo.x, p.x), y: std.f32.min(lo.y, p.y) }
+        hi = Pt { x: std.f32.max(hi.x, p.x), y: std.f32.max(hi.y, p.y) }
+    }
+    let zoom = std.f32.min((w - 120.0) / (hi.x - lo.x + 1.0), (h - 120.0) / (hi.y - lo.y + 1.0))
+    Camera { x: (lo.x + hi.x) / 2.0, y: (lo.y + hi.y) / 2.0, zoom: std.f32.min(std.f32.max(zoom, MIN_ZOOM), 1.5) }
+}
+
+/// Dots shrink when the map is zoomed out, so a big vault does not turn into one blob.
+pub fn Camera.dot(c: Camera, radius: f32) -> f32 { std.f32.max(radius * std.f32.min(c.zoom, 1.0), 1.5) }
+
+/// The dot under `at`, with a little slack so small dots can be hit.
+pub fn hit(c: Camera, nodes: [Pt], radii: [f32], at: Pt, w: f32, h: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_d: f32 = 0.0
+    for i in 0..nodes.len() {
+        let p = c.to_view(nodes[i], w, h)
+        let d = std.f32.sqrt((p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y))
+        if d <= c.dot(radii[i]) + 5.0 && (best is .None || d < best_d) {
+            best = .Some(i)
+            best_d = d
+        }
+    }
+    best
+}

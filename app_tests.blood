@@ -1,0 +1,307 @@
+namespace vault_viewer
+
+/// A, B and C in a folder; A links to B.
+fn sample() -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v")?
+    std.sys.write_text("/v/A.md", "# Hi\n\n- go to [[B]] now\n\n> quoted\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n\n---\n")?
+    std.sys.write_text("/v/B.md", "plain")?
+    std.sys.write_text("/v/C.md", "alone")?
+    let s = State {}
+    let _ = load(mut s, "/v")
+    s
+}
+
+fn gap(a: Pt, b: Pt) -> f32 { std.f32.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)) }
+
+fn handle(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, m)
+    move c
+}
+
+test "linked notes sit closer than unlinked ones, and no position is broken" {
+    let at = place(4, [Edge { a: 0, b: 1 }, Edge { a: 2, b: 3 }])
+    assert gap(at[0], at[1]) < gap(at[0], at[2])
+    for p in at { assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) }
+    assert place(0, []).len() == 0 && place(1, []).len() == 1
+}
+
+test "zoom keeps the point under the pointer" {
+    let c = Camera { x: 10.0, y: -5.0, zoom: 1.0 }
+    let p = Pt { x: 40.0, y: 20.0 }
+    let under = c.to_view(p, 400.0, 300.0)
+    let after = c.zoom_at(2.0, under, 400.0, 300.0).to_view(p, 400.0, 300.0)
+    assert std.f32.abs(after.x - under.x) < 0.01 && std.f32.abs(after.y - under.y) < 0.01
+}
+
+test "a folder that cannot be read leaves the open vault alone" {
+    provide { std.sys.MemFs } {
+        let s = sample()?
+        let _ = load(mut s, "/missing")
+        assert !s.problem.is_empty()
+        assert !(s.vault is .None)
+    }
+}
+
+test "clicking a link in a note, then a dot on the map, opens notes" {
+    provide { std.sys.MemFs } {
+        let s = sample()?
+        let w = ui.Scene.open<Msg>(256, 900.0, 600.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let link = ui.key("root").child("/v/A").index(1).child("p").index(0).child("r1")
+        w.input_with(mut s, .Activate { id: link }, draw, handle)
+        assert s.open == 1
+        update(mut s, .Open(0))
+        let id = ui.key("root").child("side").child("tabs").child("map")
+        w.input_with(mut s, .Activate { id }, draw, handle)
+        assert s.map
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let p = view_camera(s, 900.0 - SIDE, 600.0).to_view(s.at[1], 900.0 - SIDE, 600.0)
+        w.input_with(mut s, .Down { x: p.x + SIDE, y: p.y }, draw, handle)
+        w.input_with(mut s, .Up { x: p.x + SIDE, y: p.y }, draw, handle)
+        assert s.open == 1 && !s.map
+    }
+}
+
+test "dragging moves the map and does not open a note" {
+    provide { std.sys.MemFs } {
+        let s = sample()?
+        s.map = true
+        let w: f32 = 600.0
+        let p = view_camera(s, w, w).to_view(s.at[1], w, w)
+        update(mut s, .Press(p))
+        update(mut s, .Drag { to: Pt { x: p.x + 50.0, y: p.y }, w, h: w })
+        update(mut s, .Release { at: Pt { x: p.x + 50.0, y: p.y }, w, h: w })
+        assert s.map && s.open == 0
+        let q = view_camera(s, w, w).to_view(s.at[1], w, w)
+        assert std.f32.abs(q.x - p.x - 50.0) < 0.1
+    }
+}
+
+test "the last folder picked opens again, and one that cannot be read is not remembered" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let first = State {}
+        open_last(mut first)
+        assert first.vault is .None && first.problem.is_empty()
+
+        let s = sample()?
+        open_picked(mut s, "/v")
+        assert s.problem.is_empty()
+        open_picked(mut s, "/missing")
+
+        let next = State {}
+        open_last(mut next)
+        let .Some(v) = next.vault else { assert false; return }
+        assert v.root == "/v" && v.notes.len() == 3
+    }
+}
+
+test "a remembered folder that is gone is reported" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all(support())?
+        std.sys.write_text(last_file(), "/gone")?
+        let s = State {}
+        open_last(mut s)
+        assert s.vault is .None && !s.problem.is_empty()
+    }
+}
+
+test "the last note opens again, until it is gone" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = sample()?
+        step(mut s, .Open(1))
+        assert !std.sys.Fs.exists(last_file())?
+
+        open_picked(mut s, "/v")
+        step(mut s, .Open(2))
+        let next = State {}
+        open_last(mut next)
+        assert next.open == 2
+
+        // Only the folder saved, as the version before this one did.
+        std.sys.write_text(last_file(), "/v")?
+        let older = State {}
+        open_last(mut older)
+        assert older.open == 0 && !(older.vault is .None)
+
+        std.sys.write_text(last_file(), "/v\nRemoved")?
+        let gone = State {}
+        open_last(mut gone)
+        assert gone.open == 0 && !(gone.vault is .None)
+    }
+}
+
+test "the place in the last note comes back, and another note starts at the top" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = sample()?
+        open_picked(mut s, "/v")
+        step(mut s, .Open(2))
+        s.scroll = 120.5
+        remember(mut s)
+        let next = State {}
+        open_last(mut next)
+        assert next.open == 2 && next.scroll == 120.5
+
+        step(mut next, .Open(1))
+        let other = State {}
+        open_last(mut other)
+        assert other.open == 1 && other.scroll == 0.0
+
+        std.sys.write_text(last_file(), "/v\nRemoved\n120.5")?
+        let gone = State {}
+        open_last(mut gone)
+        assert gone.open == 0 && gone.scroll == 0.0
+    }
+}
+
+test "a saved place is where the note is drawn, and one past the end stops at the end" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        let text = ""
+        for i in 0..80 { text = "${text}line $i\n\n" }
+        std.sys.write_text("/v/Long.md", text)?
+        let s = State {}
+        let _ = load(mut s, "/v")
+        let w = ui.Scene.open<Msg>(1024, 900.0, 600.0)
+        let sh = ui.FakeShell {}
+        let .Some(id) = note_id(s) else { assert false; return }
+        assert w.set_host_scroll(id, 300.0, .Settled, 0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.scroll_of(id) == 300.0
+        assert w.set_host_scroll(id, 1000000.0, .Settled, 0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.scroll_of(id) > 300.0 && w.scroll_of(id) < 10000.0
+    }
+}
+
+test "the window's place comes back, even if the folder is gone, and a broken one is ignored" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = sample()?
+        // Left of the main screen, as on a second one.
+        s.window = .Some(Frame { x: -900.5, y: 40.0, w: 800.0, h: 600.0 })
+        open_picked(mut s, "/v")
+        let next = State {}
+        open_last(mut next)
+        assert next.window == s.window
+
+        std.sys.write_text(last_file(), "/gone\nA\n0.0\n1 2 800 600")?
+        let gone = State {}
+        open_last(mut gone)
+        assert gone.vault is .None && gone.window == .Some(Frame { x: 1.0, y: 2.0, w: 800.0, h: 600.0 })
+
+        for bad in ["", "1 2 800", "1 2 800 x", "1 2 800 600 5", "1 2 0 600", "1 2 inf 600", "nan 2 800 600"] {
+            assert parse_frame(bad) is .None
+        }
+    }
+}
+
+test "the map comes back where it was moved to, or fitted if it was not" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = sample()?
+        open_picked(mut s, "/v")
+        step(mut s, .Open(2))
+        s.scroll = 120.5
+        step(mut s, .ShowMap(true))
+        remember(mut s)
+        let fitted = State {}
+        open_last(mut fitted)
+        assert fitted.map && fitted.camera is .None && fitted.open == 2 && fitted.scroll == 120.5
+
+        step(mut s, .Zoom { by: 1.7, at: Pt { x: 30.0, y: 40.0 }, w: 640.0, h: 600.0 })
+        remember(mut s)
+        let moved = State {}
+        open_last(mut moved)
+        assert moved.map && !(moved.camera is .None) && moved.camera == s.camera
+
+        for bad in ["", "1 2", "1 2 0", "1 2 99", "1 2 nan", "1 2 x"] { assert parse_camera(bad) is .None }
+    }
+}
+
+test "each folder opens at its own last note, and the window does not jump" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/X.md", "x")?
+        std.sys.write_text("/w/Y.md", "y")?
+        let s = sample()?
+        open_picked(mut s, "/v")
+        step(mut s, .Open(2))
+        // Not saved yet when the next folder is picked.
+        s.scroll = 120.5
+        s.camera = .Some(Camera { x: 5.0, y: 6.0, zoom: 2.0 })
+        open_picked(mut s, "/w")
+        assert s.open == 0 && s.scroll == 0.0 && s.camera is .None
+        step(mut s, .Open(1))
+        s.window = .Some(Frame { x: 1.0, y: 2.0, w: 800.0, h: 600.0 })
+
+        s.unplaced = false
+        open_picked(mut s, "/v")
+        assert s.open == 2 && s.scroll == 120.5 && s.unplaced
+        assert s.camera == .Some(Camera { x: 5.0, y: 6.0, zoom: 2.0 })
+        assert s.window == .Some(Frame { x: 1.0, y: 2.0, w: 800.0, h: 600.0 })
+
+        // The last one used opens at launch, and the other is still known.
+        let next = State {}
+        open_last(mut next)
+        let .Some(v) = next.vault else { assert false; return }
+        assert v.root == "/v" && next.open == 2
+        open_picked(mut next, "/w")
+        assert next.open == 1
+        assert saved().len() == 2
+    }
+}
+
+test "a folder saved by an older version is kept when another is picked" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all(support())?
+        std.sys.write_text(last_file(), "/v\nB")?
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/X.md", "x")?
+        let _ = sample()?
+        let s = State {}
+        open_picked(mut s, "/w")
+        open_picked(mut s, "/v")
+        assert s.open == 1
+    }
+}
+
+test "every note comes back to its own place, in the session and after a restart" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let _ = sample()?
+        std.sys.write_text("/v/A note, 한글.md", "x")?
+        let s = State {}
+        open_picked(mut s, "/v")
+        // A, "A note, 한글", B, C: leave the second and the last scrolled.
+        step(mut s, .Open(1))
+        s.scroll = 50.5
+        step(mut s, .Open(3))
+        assert s.scroll == 0.0
+        s.scroll = 70.0
+        s.unplaced = false
+        step(mut s, .Open(1))
+        assert s.scroll == 50.5 && s.unplaced
+        step(mut s, .Open(2))
+
+        let next = State {}
+        open_last(mut next)
+        assert next.open == 2 && next.scroll == 0.0
+        step(mut next, .Open(3))
+        assert next.scroll == 70.0
+        step(mut next, .Open(1))
+        assert next.scroll == 50.5
+
+        // A removed note takes only its own place with it.
+        std.sys.Fs.remove("/v/C.md")?
+        let fewer = State {}
+        open_last(mut fewer)
+        assert fewer.open == 1 && fewer.scroll == 50.5 && fewer.scrolls.len() == 3
+    }
+}

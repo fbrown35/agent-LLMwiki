@@ -1,0 +1,779 @@
+/// A viewer for a folder of Markdown notes: a list, a note, and a map of the links. Only the AI
+/// screen writes to the folder, and only when told to.
+namespace vault_viewer
+
+const SIDE: f32 = 260.0
+const PAD: f32 = 32.0
+
+fn theme() -> ui.Theme { ui.Theme { accent: ui.Color.srgb(150u8, 130u8, 245u8, 1.0), ..ui.Theme.dark() } }
+
+pub enum Msg {
+    Pick
+    Open(u64)
+    ShowMap(bool)
+    Press(Pt)
+    Drag { to: Pt, w: f32, h: f32 }
+    LetGo
+    Release { at: Pt, w: f32, h: f32 }
+    Zoom { by: f32, at: Pt, w: f32, h: f32 }
+    Fit
+    ShowAi
+    Prepare
+    Run(str)
+    Start
+    Stop
+    Accept
+    Discard
+    Shown(u64)
+    Writer(u64)
+    Checker(u64)
+    ClaudeModel(str)
+    Model(str)
+    Url(str)
+    SignIn(u64)
+    EnterKey(u64)
+    Refresh
+    SoulEdit(ui.EditorChange)
+    SaveSoul
+    // An input box: the AI screen's is 0, a bot's has its number.
+    AskEdit { at: u64, change: ui.EditorChange }
+    AddFiles(u64)
+    DropFile { at: u64, i: u64 }
+    Listen(u64)
+    NewBot
+    OpenBot(u64)
+    CloseBot(u64)
+    DeleteBot(u64)
+    BotName { at: u64, name: str }
+    BotAi { at: u64, ai: u64 }
+    PickIcon(u64)
+    BotIcon { at: u64, icon: str }
+    PickPicture(u64)
+    BotPicture { at: u64, path: str }
+    BotCrop { at: u64, act: CropAct }
+    BotAbout { at: u64, change: ui.EditorChange }
+    SendBot(u64)
+    StopBot(u64)
+    BotShown { at: u64, i: u64 }
+    BotAccept(u64)
+    BotDiscard(u64)
+    Allow { at: u64, yes: bool }
+    ShowOut(u64)
+    LinkBot(u64)
+    CutBot(u64)
+}
+
+/// The app's windows.
+@derive(Copy, Eq) pub enum Win { Main, Bot(u64) }
+
+/// Where the window is on the screen, and its size.
+@derive(Copy, Eq) pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub struct State {
+    pub vault: Option<Vault> = .None
+    pub problem: str = ""
+    pub open: u64 = 0
+    /// How far down the open note is scrolled. The window owns the live value; `run` copies it here.
+    pub scroll: f32 = 0.0
+    /// The same for every note, by index, as of when it was last left.
+    pub scrolls: Vec<f32> = []
+    /// `.None` until known: the default size, centered.
+    pub window: Option<Frame> = .None
+    pub map: bool = false
+    pub at: Vec<Pt> = []
+    pub radii: Vec<f32> = []
+    /// `.None` fits the whole map to whatever size the view has.
+    pub camera: Option<Camera> = .None
+    pub grab: Option<Pt> = .None
+    pub dragged: bool = false
+    /// Off for a folder given on the command line, which does not replace the remembered one.
+    pub keep: bool = false
+    /// Until `run` has moved the window's scroll view to `scroll`.
+    pub unplaced: bool = true
+    /// The AI screen covers the note or the map.
+    pub ai: bool = false
+    pub ready: bool = false
+    pub setup: Setup = Setup {}
+    /// A line for each AI, as `write_status` left it.
+    pub status: str = ""
+    pub ask: Option<Page> = .None
+    /// The files that go with the next task.
+    pub files: Vec<str> = []
+    /// How many editors were made; each needs a name of its own.
+    pub pages: u64 = 0
+    pub voice: Option<Voice> = .None
+    pub bots: Vec<Bot> = []
+    /// When the Telegram workers were last looked at.
+    pub looked: u64 = 0
+    pub job: Job = Job {}
+    /// The change whose lines are shown.
+    pub shown: u64 = 0
+    pub soul: Option<Soul> = .None
+    pub notice: str = ""
+}
+
+/// Six lines for each folder, the last one used first: the folder, the note last open in it, how
+/// far down it was (then, after tabs, each other scrolled note and how far down that was), the
+/// window's place and size, whether the map was showing, and where the map was moved to (empty when
+/// it fits the window). Kept outside the vault.
+fn last_file() -> str needs { std.sys.Env } {
+    "${support()}/last-vault"
+}
+
+const RECORD: u64 = 6
+
+/// Every saved folder, each with all its lines; ones an older version left out are empty.
+fn saved() -> Vec<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(last_file()) catch { _ => return [] }
+    let lines = text.split("\n")
+    let all: Vec<Vec<str>> = []
+    let from: u64 = 0
+    while from < lines.len() {
+        let one: Vec<str> = []
+        for i in from..from + RECORD { one.push(if i < lines.len() { lines[i].clone() } else { "" }) }
+        all.push(move one)
+        from += RECORD
+    }
+    all
+}
+
+fn remember(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(vault) = s.vault else { return }
+    let note = if s.open < vault.notes.len() { vault.notes[s.open].path.clone() } else { "" }
+    // A line break in a name would shift every line after it.
+    if vault.root.contains("\n") || note.contains("\n") { return }
+    let window = if s.window is .Some(f) { "${f.x} ${f.y} ${f.w} ${f.h}" } else { "" }
+    let screen = if s.map { "map" } else { "note" }
+    let camera = if s.camera is .Some(c) { "${c.x} ${c.y} ${c.zoom}" } else { "" }
+    let scrolls = scroll_line(s, vault)
+    let text = "${vault.root}\n$note\n$scrolls\n$window\n$screen\n$camera"
+    for other in saved() {
+        if other[0] == vault.root { continue }
+        for line in other { text = "$text\n$line" }
+    }
+    let file = last_file()
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file)?)?
+        std.sys.write_text(file, text)?
+    } catch { _ => s.problem = "마지막 위치를 저장할 수 없습니다." }
+}
+
+fn scroll_line(s: State, vault: Vault) -> str {
+    let scrolls = "${s.scroll}"
+    for i in 0..vault.notes.len() {
+        let path = vault.notes[i].path
+        if i == s.open || s.scrolls[i] == 0.0 || path.contains("\t") || path.contains("\n") { continue }
+        scrolls = "$scrolls\t$path\t${s.scrolls[i]}"
+    }
+    scrolls
+}
+
+/// Reads the open folder again after its notes changed, staying at the same one.
+pub fn reload(mut s: State) needs { std.sys.Fs } {
+    let .Some(vault) = s.vault else { return }
+    let note = if s.open < vault.notes.len() { vault.notes[s.open].path.clone() } else { "" }
+    let one = [vault.root.clone(), note, scroll_line(s, vault), "", "", ""]
+    if load(mut s, one[0]) { restore(mut s, one) }
+}
+
+/// Opens a folder the user picked, at the note last open in it, and remembers it for the next launch
+/// if it could be read. The window and the choice of note or map stay as they are.
+pub fn open_picked(mut s: State, root: str) needs { std.sys.Env, std.sys.Fs } {
+    // The folder being left may have changes that are not saved yet.
+    if s.keep { remember(mut s) }
+    if !load(mut s, root) { return }
+    s.keep = true
+    for one in saved() { if one[0] == root { restore(mut s, one) } }
+    remember(mut s)
+}
+
+/// Back to where the open folder was left. A note that is gone falls back to the first one.
+fn restore(mut s: State, one: [str]) {
+    s.camera = parse_camera(one[5])
+    let .Some(vault) = s.vault else { return }
+    let fields = one[2].split("\t")
+    let places: Map<str, f32> = Map.new()
+    places.insert(one[1].clone(), (std.num.parse_f64(fields[0]) ?? 0.0).to_f32())
+    let f: u64 = 1
+    while f + 1 < fields.len() {
+        places.insert(fields[f].clone(), (std.num.parse_f64(fields[f + 1]) ?? 0.0).to_f32())
+        f += 2
+    }
+    for i in 0..vault.notes.len() {
+        s.scrolls[i] = places.get(vault.notes[i].path) ?? 0.0
+        if vault.notes[i].path == one[1] { s.open = i }
+    }
+    if s.open < s.scrolls.len() { s.scroll = s.scrolls[s.open] }
+}
+
+/// The numbers on a line, or nothing at all if any part of it is not a usable one.
+fn numbers(line: str) -> Vec<f32> {
+    let n: Vec<f32> = []
+    for part in line.split(" ") {
+        let x = (std.num.parse_f64(part) catch { _ => return [] }).to_f32()
+        if !std.f32.is_finite(x) { return [] }
+        n.push(x)
+    }
+    n
+}
+
+fn parse_frame(line: str) -> Option<Frame> {
+    let n = numbers(line)
+    if n.len() != 4 || n[2] < 200.0 || n[3] < 200.0 { return .None }
+    .Some(Frame { x: n[0], y: n[1], w: n[2], h: n[3] })
+}
+
+fn parse_camera(line: str) -> Option<Camera> {
+    let n = numbers(line)
+    if n.len() != 3 || n[2] < MIN_ZOOM || n[2] > MAX_ZOOM { return .None }
+    .Some(Camera { x: n[0], y: n[1], zoom: n[2] })
+}
+
+/// Opens the last folder where it was left, and sets the window's place. With none saved, the
+/// welcome screen stays.
+pub fn open_last(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    let all = saved()
+    if all.len() == 0 { return }
+    s.window = parse_frame(all[0][3])
+    if !load(mut s, all[0][0]) { return }
+    s.keep = true
+    s.map = all[0][4] == "map"
+    restore(mut s, all[0])
+}
+
+/// `update`, remembering the note whenever another one opens, each where it was left.
+pub fn step(mut s: State, msg: Msg) needs { std.sys.Env, std.sys.Fs } {
+    let was = s.open
+    update(mut s, msg)
+    if s.open != was {
+        s.scrolls[was] = s.scroll
+        s.scroll = s.scrolls[s.open]
+        s.unplaced = true
+        if s.keep { remember(mut s) }
+    }
+}
+
+/// False when the folder could not be read; whatever was open stays open.
+pub fn load(mut s: State, root: str) -> bool needs { std.sys.Fs } {
+    let v = open_vault(root) catch {
+        e => {
+            s.problem = "폴더를 열 수 없습니다: $root"
+            return false
+        }
+    }
+    let n = v.notes.len()
+    let degree: Vec<f32> = Vec.filled(n, 0.0)
+    for e in v.edges { degree[e.a] += 1.0; degree[e.b] += 1.0 }
+    s.radii = []
+    for d in degree { s.radii.push(std.f32.min(4.0 + 1.5 * std.f32.sqrt(d), 14.0)) }
+    s.at = place(n, v.edges)
+    s.problem = if v.skipped > 0 { "읽지 못한 항목 ${v.skipped}개" } else { "" }
+    s.vault = .Some(v)
+    s.open = 0
+    s.scroll = 0.0
+    s.scrolls = Vec.filled(n, 0.0)
+    s.unplaced = true
+    s.camera = .None
+    s.grab = .None
+    true
+}
+
+fn view_camera(s: State, w: f32, h: f32) -> Camera { s.camera ?? fit(s.at, w, h) }
+
+/// Everything a click or key does, except picking a folder.
+pub fn update(mut s: State, msg: Msg) {
+    match msg {
+        .Pick => {}
+        .Open(i) => { s.open = i; s.map = false; s.ai = false }
+        .ShowMap(on) => { s.map = on; s.ai = false }
+        .Press(p) => { s.grab = .Some(p); s.dragged = false }
+        .Drag { to, w, h } => {
+            let .Some(from) = s.grab else { return }
+            let dx = to.x - from.x
+            let dy = to.y - from.y
+            // A click may wobble a little before it counts as a drag.
+            if !s.dragged && dx * dx + dy * dy < 9.0 { return }
+            let c = view_camera(s, w, h)
+            s.camera = .Some(Camera { x: c.x - dx / c.zoom, y: c.y - dy / c.zoom, zoom: c.zoom })
+            s.grab = .Some(to)
+            s.dragged = true
+        }
+        .LetGo => s.grab = .None
+        .Release { at, w, h } => {
+            if !s.dragged {
+                if hit(view_camera(s, w, h), s.at, s.radii, at, w, h) is .Some(i) { s.open = i; s.map = false }
+            }
+            s.grab = .None
+        }
+        .Zoom { by, at, w, h } => s.camera = .Some(view_camera(s, w, h).zoom_at(by, at, w, h))
+        .Fit => s.camera = .None
+        _ => {}
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = theme()
+    v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
+        draw_side(s, mut v)
+        match s.vault {
+            .None => draw_welcome(s, mut v)
+            .Some(vault) => if s.ai { draw_desk(s, mut v) } else if s.map { draw_map(s, vault, mut v) } else { draw_note(s, vault, mut v) }
+        }
+    }
+}
+
+fn draw_side(s: State, mut v: ui.View<Msg>) {
+    let t = theme()
+    // The close, minimize and zoom buttons sit over the top left corner.
+    let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: 12.0, top: 36.0, right: 12.0, bottom: 12.0 } })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let item = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)) }
+    let plain = v.style(item)
+    let chosen = v.style(item.with_bg(ui.Color.over_srgb(t.surface, t.accent, 0.35)))
+    v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 8.0, style: side }) { mut v =>
+        v.button("pick", "vault 폴더 열기", .Pick)
+        if s.vault is .Some(vault) {
+            v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
+                v.button("note", "노트", .ShowMap(false))
+                v.button("map", "그래프", .ShowMap(true))
+                v.button("ai", "AI", .ShowAi)
+                if s.map && !s.ai { v.button("fit", "전체 보기", .Fit) }
+            }
+            v.text("count", "${base_name(vault.root)} · 노트 ${vault.notes.len()} · 연결 ${vault.edges.len()}", muted)
+            if !s.problem.is_empty() { v.text("problem", s.problem, muted) }
+            v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                for i in 0..vault.notes.len() {
+                    v.row_ix(i, ui.Box { style: if i == s.open { chosen } else { plain } }) { mut v =>
+                        v.on_click(.Open(i))
+                        v.label(vault.notes[i].path)
+                    }
+                }
+            }
+        } else {
+            v.col("gap", ui.Box { h: .Fill }) { _ => }
+        }
+        draw_bot_states(s, mut v, SIDE - 24.0)
+    }
+}
+
+fn draw_welcome(s: State, mut v: ui.View<Msg>) {
+    let t = theme()
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        v.label("LLM wiki 폴더를 열면 노트와 그래프가 보입니다.")
+        if !s.problem.is_empty() { v.text("problem", s.problem, v.style(ui.Style { color: .Some(t.muted) })) }
+    }
+}
+
+// ---- note ----
+
+/// A run of text on one line.
+struct Run { text: str, ink: Ink, link: Option<Target>, w: f32 }
+
+fn font_of(ink: Ink, size: f32, heavy: bool) -> ui.Font {
+    ui.Font.sized(size, if ink.code { ui.FACE_MONO } else if ink.bold || heavy { ui.FACE_BOLD } else { ui.FACE_REGULAR })
+}
+
+/// A space hanging past the edge would make the text wrap a second time.
+fn trim_end(mut lines: Vec<Vec<Run>>) {
+    let last = lines.len() - 1
+    let n = lines[last].len()
+    if n > 0 {
+        let text = lines[last][n - 1].text.clone()
+        while text.ends_with(" ") { text = text[0..text.len() - 1].clone() }
+        lines[last][n - 1].text = move text
+    }
+}
+
+/// Breaks segments into lines no wider than `width`: at spaces, or inside a word that is too long alone.
+fn wrap(mut v: ui.View<Msg>, segs: [Seg], size: f32, heavy: bool, width: f32) -> Vec<Vec<Run>> {
+    let lines: Vec<Vec<Run>> = [[]]
+    let used: f32 = 0.0
+    for s in segs {
+        let font = font_of(s.ink, size, heavy)
+        let at: u64 = 0
+        while at < s.text.len() {
+            if s.text.byte(at) == '\n' {
+                lines.push([])
+                used = 0.0
+                at += 1
+                continue
+            }
+            let end = at
+            while end < s.text.len() && s.text.byte(end) != ' ' && s.text.byte(end) != '\n' { end += 1 }
+            while end < s.text.len() && s.text.byte(end) == ' ' { end += 1 }
+            let word = s.text[at..end].clone()
+            let w = v.measure_text(word, font)
+            if used > 0.0 && used + v.measure_text(word.trim(), font) > width {
+                trim_end(mut lines)
+                lines.push([])
+                used = 0.0
+            }
+            while w > width && word.len() > 4 {
+                end = s.text.floor_char_boundary(at + std.num.max<u64>(word.len() / 2, 4))
+                word = s.text[at..end].clone()
+                w = v.measure_text(word, font)
+            }
+            let last = lines.len() - 1
+            let n = lines[last].len()
+            if n > 0 && lines[last][n - 1].ink == s.ink && lines[last][n - 1].link == s.link {
+                lines[last][n - 1].text.push(word)
+                lines[last][n - 1].w += w
+            } else {
+                lines[last].push(Run { text: word, ink: s.ink, link: s.link, w })
+            }
+            used += w
+            at = end
+        }
+    }
+    lines
+}
+
+fn draw_segs(mut v: ui.View<Msg>, key: str, segs: [Seg], size: f32, heavy: bool, width: f32) {
+    let t = theme()
+    let lines = wrap(mut v, segs, size, heavy, width)
+    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 5.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { min_h: size * 1.25 }) { mut v =>
+                for j in 0..lines[i].len() {
+                    let r = lines[i][j]
+                    let color = match r.link {
+                        .Some(.Note(_)) => t.accent
+                        .Some(_) => t.muted
+                        .None => if r.ink.italic || r.ink.strike { t.muted } else { t.text }
+                    }
+                    let style = v.style(ui.Style {
+                        color: .Some(color)
+                        hover_color: if r.link is .Some(.Note(_)) { .Some(t.text) } else { .None }
+                        font: font_of(r.ink, size, heavy)
+                    })
+                    v.text("r${j}", r.text, style)
+                    if r.link is .Some(.Note(n)) { v.on_click(.Open(n)) }
+                }
+            }
+        }
+    }
+}
+
+/// By folder and note, so each one keeps its own place.
+fn note_key(vault: Vault, i: u64) -> str { "${vault.root}/${vault.notes[i].path}" }
+
+fn draw_note(s: State, vault: Vault, mut v: ui.View<Msg>) {
+    let t = theme()
+    let width = std.f32.min(std.f32.max(v.width() - SIDE - PAD * 2.0, 200.0), 760.0)
+    if s.open >= vault.notes.len() {
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.label("이 폴더에는 .md 노트가 없습니다.") }
+        return
+    }
+    let note = vault.notes[s.open]
+    v.scroll(note_key(vault, s.open), ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(PAD) }) { mut v =>
+        draw_segs(mut v, "title", [Seg { text: note.name.clone() }], 26.0, true, width)
+        for i in 0..note.pieces.len() {
+            let p = note.pieces[i]
+            let inset = p.quote.to_f32() * 16.0 + p.indent.to_f32() * 22.0
+            let room = std.f32.max(width - inset, 120.0)
+            v.row_ix(i, ui.Box {}) { mut v =>
+                v.spacer("in", .Fixed { pt: std.f32.max(inset - 22.0, 0.0) }, .Fixed { pt: 1.0 })
+                if inset > 0.0 {
+                    v.text_box("mark", if p.quote > 0 && p.marker.is_empty() { "│" } else { p.marker }, .Fixed { pt: 22.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                }
+                match p.shape {
+                    .Para => draw_segs(mut v, "p", p.cells[0], 15.0, false, room)
+                    .Heading(level) => draw_segs(mut v, "h", p.cells[0], std.f32.max(26.0 - level.to_f32() * 3.0, 15.0), true, room)
+                    .Rule => v.rect("rule", ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(t.border) }) })
+                    .Code => {
+                        let box = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(12.0) })
+                        v.col("code", ui.Box { w: .Fixed { pt: room }, style: box }) { mut v =>
+                            let mono: Vec<Seg> = []
+                            for c in p.cells[0] { mono.push(Seg { text: c.text.clone(), ink: Ink { code: true }, link: c.link }) }
+                            draw_segs(mut v, "c", mono, 13.0, false, room - 24.0)
+                        }
+                    }
+                    .Row { header } => {
+                        let each = room / std.num.max<u64>(p.cells.len(), 1).to_f32()
+                        for c in 0..p.cells.len() {
+                            draw_segs(mut v, "t${c}", p.cells[c], 14.0, header, std.f32.max(each - 8.0, 24.0))
+                            v.spacer("g${c}", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- map ----
+
+fn draw_map(s: State, vault: Vault, mut v: ui.View<Msg>) {
+    let t = theme()
+    let w = std.f32.max(v.width() - SIDE, 100.0)
+    let h = std.f32.max(v.height(), 100.0)
+    let cam = view_camera(s, w, h)
+    let line = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.over_srgb(t.bg, t.text, 0.28) }
+    let held = !(s.grab is .None)
+    v.stack("map", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        // One canvas holds 256 lines, so a big vault gets several.
+        let from: u64 = 0
+        while from < vault.edges.len() {
+            let to = std.num.min<u64>(from + ui.canvas.CTX_STROKES, vault.edges.len())
+            v.canvas("e${from}", ui.Size { w, h }) { mut c, _ =>
+                for i in from..to {
+                    let a = cam.to_view(s.at[vault.edges[i].a], w, h)
+                    let b = cam.to_view(s.at[vault.edges[i].b], w, h)
+                    c.line(ui.canvas.Pt.new(a.x, a.y), ui.canvas.Pt.new(b.x, b.y), line)
+                }
+            }
+            from = to
+        }
+        v.stack("dots", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            // The open note goes last, on top of the others.
+            for k in 0..=s.at.len() {
+                let i = if k == s.at.len() { s.open } else { k }
+                if i >= s.at.len() || (k == i && i == s.open) { continue }
+                let p = cam.to_view(s.at[i], w, h)
+                if p.x < -100.0 || p.y < -30.0 || p.x > w + 100.0 || p.y > h + 30.0 { continue }
+                let r = cam.dot(s.radii[i])
+                v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x - r, p.y - r, r * 2.0, r * 2.0), fill: if i == s.open { t.accent } else { t.muted }, radius: r })
+                // Names only when there is room to read them.
+                if cam.zoom > 0.7 || s.at.len() <= 40 || i == s.open {
+                    v.paint_text(vault.notes[i].name, ui.PaintText {
+                        at: ui.Rect.new(p.x - 90.0, p.y + r + 3.0, 180.0, 16.0)
+                        color: t.text
+                        font: ui.Font { align: .Center, ..ui.Font.sized(11.0, ui.FACE_REGULAR) }
+                    })
+                }
+            }
+        }
+    }
+    v.on_input { move e =>
+        let at = Pt { x: e.x, y: e.y }
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(.Press(at))
+            .Move => if held { .Send(.Drag { to: at, w, h }) } else { .Pass }
+            .Up { .. } => .Send(.Release { at, w, h })
+            .Cancel => .Send(.LetGo)
+            .Wheel { dy, .. } => .Send(.Zoom { by: std.f32.exp(-dy * 0.01), at, w, h })
+            _ => .Pass
+        }
+    }
+}
+
+/// The scroll view of the open note, which keeps its place while the map covers it.
+fn note_id(s: State) -> Option<ui.Id> {
+    let .Some(vault) = s.vault else { return .None }
+    if s.open >= vault.notes.len() { return .None }
+    .Some(ui.key("root").child(note_key(vault, s.open)))
+}
+
+fn on(mut s: State, move msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    match msg {
+        .AddFiles(at) => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("첨부할 파일 고르기"), allows_multiple: true }) catch { _ => .None }
+            if picked is .Some(files) { attach(mut s, at, files) }
+            return
+        }
+        .PickPicture(at) => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("아이콘으로 쓸 그림 고르기"), allowed_extensions: if on_windows() { ["png", "jpg", "jpeg", "gif", "tiff", "bmp"] } else { ["png", "jpg", "jpeg", "heic", "gif", "webp", "tiff", "bmp"] }
+            }) catch { _ => .None }
+            if picked is .Some(files) && files.len() > 0 { bot_step(mut s, .BotPicture { at, path: files[0].clone() }) }
+            return
+        }
+        .ShowOut(at) => { ui.desktop.reveal_file("${bot_dir(at)}/space/out") catch { _ => {} }; return }
+        .Pick => {}
+        _ => { step(mut s, msg); bot_step(mut s, msg); desk_step(mut s, move msg); return }
+    }
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("vault 폴더 열기"), can_choose_files: false, can_choose_directories: true
+    }) catch { _ => { s.problem = "폴더 선택 창을 열 수 없습니다."; .None } }
+    if picked is .Some(dirs) {
+        if dirs.len() == 0 { return }
+        if is_dirty(s) { save_soul(mut s) }
+        s.soul = .None
+        open_picked(mut s, slashed(dirs[0]))
+        open_desk(mut s)
+    }
+}
+
+const SETTLE_MS: u64 = 500
+
+/// The window as it is now; `.None` in full screen, which is not a size to come back to.
+fn frame_of(sh: ui.Window, w: f32, h: f32) -> Option<Frame> needs { ui.WindowHost } {
+    let (x, y) = sh.panel_origin()?
+    let screen = sh.window_display()?.frame_rect()
+    if x == screen.x && y == screen.y && w == screen.w { return .None }
+    .Some(Frame { x, y, w, h })
+}
+
+/// `ui.app.run`, which keeps the window's place and scroll positions to itself, plus starting from
+/// the saved ones and saving them once they stop changing.
+fn run(mut s: State) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let opened = false
+    let windows: u64 = 1
+    let clean = true
+    let looked: u64 = 0
+    defer { if !clean { r.abort_turn() } }
+    // When the unsaved scroll, window or map last changed.
+    let moved: Option<u64> = .None
+    // The last window that stayed put, for when full screen passes through other sizes.
+    let settled = s.window
+    let size = if s.window is .Some(f) { ui.Size { w: f.w, h: f.h } } else { ui.Size { w: 1100.0, h: 720.0 } }
+    // The host centers the window instead when this is on no screen.
+    let origin: Option<ui.app.Point> = if s.window is .Some(f) { .Some(ui.app.Point.new(f.x, f.y)) } else { .None }
+    let spec = ui.app.WindowSpec { kind: .Standard { initial_size: size, initial_origin: origin } }
+
+    while !r.should_exit() {
+        clean = false
+        let map = s.map
+        let camera = s.camera
+        r.sh.clear()
+        r.sh.window_with(Win.Main, "Vault Viewer", spec)
+        for b in s.bots {
+            if !b.open { continue }
+            r.sh.window_with(Win.Bot(b.id), b.name, ui.app.WindowSpec.standard(680.0, 760.0))
+            r.sh.on_close(.CloseBot(b.id))
+        }
+        r.reconcile_windows()
+        // Editors belong to a window by its number, and the runner numbers windows as they open.
+        for b in mut s.bots {
+            let there = r.is_open(Win.Bot(b.id))
+            let fresh = there && b.window == 0
+            if fresh { windows += 1; b.window = windows; mount_bot(mut b, mut s.pages) }
+            if !there { b.window = 0; b.in_own = ui.ImageId.none(); b.in_crop = ui.ImageId.none() }
+            // shortcut: a removed bot's picture stays with the main window until the app quits, release it if bots come and go by the hundred
+            if b.repaint && r.find_slot(Win.Main) is .Some(slot) && r.take_slot(slot) is .Some(lw) {
+                b.in_main = hang(mut lw.sh, b.in_main, b.picture)
+                r.restore_slot(slot, move lw)
+            }
+            if (b.repaint || fresh) && r.find_slot(Win.Bot(b.id)) is .Some(slot) && r.take_slot(slot) is .Some(lw) {
+                b.in_own = hang(mut lw.sh, b.in_own, b.picture)
+                b.in_crop = hang(mut lw.sh, b.in_crop, b.crop.pixels, b.crop.wide, b.crop.high)
+                r.restore_slot(slot, move lw)
+            }
+            if b.repaint || fresh { r.invalidate_all() }
+            b.repaint = false
+            if there && b.front && r.find_slot(Win.Bot(b.id)) is .Some(slot) && r.take_slot(slot) is .Some(lw) {
+                lw.sh.set_visible(true)
+                r.restore_slot(slot, move lw)
+            }
+            b.front = false
+        }
+        // The bots' windows go with the main one.
+        if opened && !r.is_open(Win.Main) { clean = true; return 0u8 }
+        if !opened {
+            if !r.is_open(Win.Main) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let now = r.now_ns()
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        if lw.id is .Bot(id) {
+                            draw_bot_window(s, id, mut lw.session.scene.draft)
+                        } else {
+                            if s.unplaced {
+                                s.unplaced = false
+                                if note_id(s) is .Some(id) { let _ = lw.session.scene.set_host_scroll(id, s.scroll, .Settled, now) }
+                            }
+                            draw(s, mut lw.session.scene.draft)
+                        }
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on(mut s, move msg)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => { pump = .Done }
+            }
+        }
+        if !s.unplaced && r.window(Win.Main) is .Some(info) {
+            let y = s.scroll
+            let window = s.window
+            let slot = r.find_slot(Win.Main) ?? 0
+            if r.take_slot(slot) is .Some(lw) {
+                if note_id(s) is .Some(id) { y = lw.session.scene.scroll_of(id) }
+                window = frame_of(lw.sh, info.w, info.h)
+                r.restore_slot(slot, move lw)
+            }
+            if window is .None { window = settled }
+            if y != s.scroll || window != s.window || map != s.map || camera != s.camera {
+                s.scroll = y
+                s.window = window
+                moved = .Some(r.now_ns())
+            }
+        }
+        if moved is .Some(at) {
+            let done = r.now_ns() >= at + SETTLE_MS * 1_000_000
+            if done {
+                moved = .None
+                settled = s.window
+                if s.keep { remember(mut s) }
+            }
+            // Wakes the window to save even if nothing else happens.
+            r.set_idle_wait_ms(if done { ui.app.DEFAULT_IDLE_WAIT_MS } else { SETTLE_MS })
+        }
+        // Workers cannot wake the window, so it looks every half second while one may have news.
+        if is_busy(s) && r.now_ns() >= looked + SETTLE_MS * 1_000_000 {
+            looked = r.now_ns()
+            let news = desk_tick(mut s)
+            if bots_tick(mut s, r.now_ns()) || news { r.invalidate_all() }
+        }
+        if moved is .None { r.set_idle_wait_ms(if is_busy(s) { SETTLE_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS }) }
+        clean = true
+    }
+    0u8
+}
+
+fn run_worker(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
+    if args[0] == "--work" { work_and_report() }
+    if args[0] == "--status" { write_status() }
+    let id = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    if args[0] == "--bot" { bot_work_and_report(id) }
+    if args[0] == "--token" { ask_token(id) }
+    if args[0] == "--forget" { forget_token(id) }
+    if args[0] == "--telegram" && args.len() > 2 { answer_telegram(id, std.num.parse_u64(args[2]) ?? 0) }
+    if args[0] == "--key" && args.len() > 1 { ask_key(std.num.parse_u64(args[1]) ?? OPEN_API) }
+}
+
+pub fn main() -> u8 {
+    let args = provide { std.sys.Host } { std.os.args() }
+    if args.len() > 0 && args[0].starts_with("--") {
+        if on_windows() {
+            provide { std.sys.Host, WinKeys } { run_worker(args) }
+        } else {
+            provide { std.sys.Host, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } { run_worker(args) }
+        }
+        return 0u8
+    }
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live } {
+        let s = State {}
+        if args.len() > 0 { let _ = load(mut s, slashed(args[0])) } else { open_last(mut s) }
+        open_desk(mut s)
+        for id in bot_ids() { s.bots.push(load_bot(id)) }
+        let code = run(mut s)
+        hush(mut s)
+        if is_dirty(s) { save_soul(mut s) }
+        // Quitting right after a change leaves it unsaved.
+        if s.keep { remember(mut s) }
+        code
+    }
+}

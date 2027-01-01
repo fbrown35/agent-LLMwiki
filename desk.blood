@@ -1,0 +1,285 @@
+/// The AI screen: give a task, look over what came back, choose who does what, write SOUL.md.
+namespace vault_viewer
+
+/// SOUL.md while it is open for writing.
+pub struct Soul { pub doc: ui.SharedDocument, pub pane: ui.authority.Owner, pub saved: str }
+
+fn open_soul(root: str) -> Option<Soul> needs { std.sys.Fs } {
+    // An unreadable file must not be replaced by the sample.
+    let text = if std.sys.Fs.exists("$root/SOUL.md") ?? true { std.sys.Fs.read_text("$root/SOUL.md") catch { _ => return .None } } else { SOUL }
+    let doc = ui.SharedDocument.new(ui.key("soul"), text.clone(), ui.doc.HistoryLimit {}, 1)?
+    let pane = doc.mount(ui.key("soul-pane"), 1)?
+    .Some(Soul { doc: move doc, pane, saved: move text })
+}
+
+pub fn is_dirty(s: State) -> bool {
+    let .Some(soul) = s.soul else { return false }
+    soul.doc.text() != soul.saved
+}
+
+pub fn save_soul(mut s: State) needs { std.sys.Fs } {
+    let .Some(vault) = s.vault else { return }
+    let path = "${vault.root}/SOUL.md"
+    let disk = std.sys.Fs.read_text(path) ?? ""
+    let open = move s.soul
+    s.soul = .None
+    let .Some(soul) = move open else { return }
+    let text = soul.doc.text().to_owned()
+    // Changed by someone else since it was opened: keep both.
+    let clash = !disk.is_empty() && disk != soul.saved && disk != text
+    if clash { path = "${vault.root}/SOUL (앱에서 편집).md" }
+    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?; true } catch { _ => false }
+    s.notice = if ok && clash { "SOUL.md가 밖에서 바뀌어, 편집한 내용은 'SOUL (앱에서 편집).md'로 저장했습니다." } else if ok { "SOUL.md를 저장했습니다." } else { "SOUL.md를 저장할 수 없습니다." }
+    s.soul = .Some(Soul { doc: move soul.doc, pane: soul.pane, saved: if ok { move text } else { move soul.saved } })
+}
+
+/// Reads what the screen shows about the open folder.
+pub fn open_desk(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(vault) = s.vault else { return }
+    s.ready = is_ready(vault.root)
+    s.setup = read_setup()
+    s.job = read_job(vault.root)
+    if s.ask is .None { s.ask = new_page(mut s.pages, "", 1) }
+    if !is_dirty(s) { s.soul = open_soul(vault.root) }
+}
+
+fn check_status(mut s: State) needs { std.sys.Process } {
+    let _ = start_worker(["--status"]) catch { Trouble { text } => { s.notice = text; 0u64 } }
+}
+
+/// Everything on this screen that reaches outside the window.
+pub fn desk_step(mut s: State, move msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = if s.vault is .Some(v) { v.root.clone() } else { return }
+    s.notice = ""
+    match move msg {
+        .ShowAi => { s.ai = true; open_desk(mut s); check_status(mut s) }
+        .Prepare => {
+            prepare(root, pattern()) catch { _ => { s.notice = "폴더에 쓸 수 없습니다."; return } }
+            reload(mut s)
+            open_desk(mut s)
+            if first_task(root) is .Some(task) { begin(mut s, root, task) } else { s.notice = "준비했습니다. 아직 정리할 것이 없습니다. raw/ 폴더에 자료를 넣거나 아래에 파일을 첨부하세요." }
+        }
+        .Run(task) => begin(mut s, root, task)
+        .Start => {
+            let task = page_text(s.ask).trim().clone()
+            if task.is_empty() && s.files.len() == 0 { s.notice = "할 일을 적어 주세요."; return }
+            begin(mut s, root, if task.is_empty() { INGEST } else { task })
+        }
+        .Stop => { stop_run(job_dir(), "--work"); s.job = read_job(root) }
+        .Accept => {
+            let job = job_dir()
+            let blocked = apply(root, "$job/base", "$job/work", s.job.changes) catch { _ => { s.notice = "반영하다가 멈췄습니다. 일부만 바뀌었을 수 있습니다."; reload(mut s); return } }
+            if blocked.len() > 0 {
+                s.notice = "작업하는 동안 vault에서 바뀐 노트가 있어 아무것도 반영하지 않았습니다: ${std.text.join(blocked, ", ")}"
+                return
+            }
+            s.notice = "노트 ${s.job.changes.len()}개를 반영했습니다."
+            keep_files(root, job) catch { Trouble { text } => s.notice = "${s.notice} $text", _ => s.notice = "${s.notice} 첨부 파일은 raw/에 넣지 못했습니다." }
+            close_job() catch { _ => {} }
+            reload(mut s)
+            open_desk(mut s)
+        }
+        .Discard => { close_job() catch { _ => s.notice = "작업 폴더를 치울 수 없습니다." }; s.job = read_job(root) }
+        .Shown(i) => s.shown = i
+        .Writer(ai) => { s.setup.writer = ai; keep_setup(mut s) }
+        .Checker(ai) => { s.setup.checker = ai; keep_setup(mut s) }
+        .ClaudeModel(text) => { s.setup.claude_model = text.trim().clone(); keep_setup(mut s) }
+        .Model(text) => { s.setup.model = text.trim().clone(); keep_setup(mut s) }
+        .Url(text) => { s.setup.url = text.trim().clone(); keep_setup(mut s) }
+        .SignIn(ai) => sign_in(ai) catch { Trouble { text } => s.notice = text }
+        .EnterKey(ai) => { let _ = start_worker(["--key", "$ai"]) catch { Trouble { text } => { s.notice = text; 0u64 } } }
+        .Refresh => check_status(mut s)
+        .SoulEdit(change) => {
+            let open = move s.soul
+            s.soul = .None
+            if move open is .Some(soul) {
+                let doc = move soul.doc
+                let _ = doc.apply_change(change)
+                s.soul = .Some(Soul { doc: move doc, pane: soul.pane, saved: move soul.saved })
+            }
+        }
+        .SaveSoul => { save_soul(mut s); reload(mut s); open_desk(mut s) }
+        _ => {}
+    }
+}
+
+/// Starts a job with the files attached to the input.
+fn begin(mut s: State, root: str, task: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // The AI follows the SOUL.md on disk.
+    if is_dirty(s) { save_soul(mut s); if is_dirty(s) { return } }
+    hush(mut s)
+    let ok = true
+    start_job(root, task, s.files) catch { Trouble { text } => { s.notice = text; ok = false } }
+    s.job = read_job(root)
+    s.shown = 0
+    if ok { s.files = []; s.ask = new_page(mut s.pages, "", 1) }
+}
+
+fn keep_setup(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    write_setup(s.setup) catch { _ => s.notice = "설정을 저장할 수 없습니다." }
+}
+
+/// Picks up what workers have written since; true when the screen should be drawn again.
+pub fn desk_tick(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let changed = false
+    if s.ai {
+        let now = std.sys.Fs.read_text("${support()}/ai-status") ?? ""
+        if now != s.status { s.status = now; changed = true }
+    }
+    if s.job.running {
+        let .Some(vault) = s.vault else { return changed }
+        let job = read_job(vault.root)
+        if !job.running || job.log != s.job.log { s.job = move job; changed = true }
+    }
+    changed
+}
+
+// ---- drawing ----
+
+pub fn draw_desk(s: State, mut v: ui.View<Msg>) {
+    let t = theme()
+    let width = std.f32.min(std.f32.max(v.width() - SIDE - PAD * 2.0, 240.0), 760.0)
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.scroll("desk", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(PAD) }) { mut v =>
+        heading(mut v, "h-task", "AI에게 맡기기", width)
+        if !s.notice.is_empty() { para(mut v, "notice", s.notice, width) }
+        if !s.ready {
+            para(mut v, "ready", "이 폴더를 앱에 내장된 카파시의 LLM wiki로 만들고 바로 정리를 시작합니다. raw/와 wiki/ 폴더, AGENTS.md, CLAUDE.md, SOUL.md, index.md, log.md, llm-wiki.md를 만듭니다. 이미 있는 파일은 건드리지 않습니다.", width)
+            press(mut v, "prepare", "카파시 LLM wiki 시작", .Prepare)
+        } else if s.job.running {
+            para(mut v, "task-now", s.job.task, width)
+            press(mut v, "stop", "중지", .Stop)
+            para(mut v, "log", s.job.log, width)
+        } else if s.job.changes.len() > 0 {
+            draw_result(s, mut v, width)
+        } else {
+            draw_result(s, mut v, width)
+            v.row("presets", ui.Box { gap: 8.0 }) { mut v =>
+                press(mut v, "ingest", "자료 정리 시작", .Run(INGEST))
+                press(mut v, "lint", "위키 점검 시작", .Run(LINT))
+            }
+            draw_ask(s, mut v, 0, s.ask, s.files, width, "시작", .Start)
+        }
+        draw_bots(s, mut v, width)
+        heading(mut v, "h-who", "AI 역할", width)
+        choices(mut v, "writer", "작성", s.setup.writer, 4, width)
+        choices(mut v, "checker", "검사", s.setup.checker, 5, width)
+        draw_links(s, mut v, width)
+        heading(mut v, "h-soul", "SOUL.md", width)
+        v.text("soul-about", "AI의 성격과 원칙입니다. 모든 작업에 함께 전달됩니다.", muted)
+        if s.soul is .Some(soul) {
+            let paper = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(12.0) })
+            v.editor("soul", "SOUL.md", soul.doc, soul.pane, ui.EditorSpec { w: .Fixed { pt: width }, style: paper }, |move c| .SoulEdit(move c))
+            v.row("soul-save", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                press(mut v, "save", "저장", .SaveSoul)
+                if is_dirty(s) { v.text("dirty", "저장하지 않은 내용이 있습니다.", muted) }
+            }
+        } else {
+            para(mut v, "no-soul", "SOUL.md를 읽을 수 없습니다.", width)
+        }
+    }
+}
+
+/// The theme's own buttons and fields have the color of this page, so these get one that shows.
+fn press(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let t = theme()
+    let style = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 5.0), bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.14)), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.24)) })
+    v.button_styled(key, label, style, move msg)
+}
+
+fn box_field(mut v: ui.View<Msg>, width: f32) -> ui.FieldSpec {
+    let t = theme()
+    ui.FieldSpec { w: .Fixed { pt: width }, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) }) }
+}
+
+fn heading(mut v: ui.View<Msg>, key: str, text: str, width: f32) {
+    draw_segs(mut v, key, [Seg { text: text.clone() }], 19.0, true, width)
+}
+
+fn para(mut v: ui.View<Msg>, key: str, text: str, width: f32) {
+    draw_segs(mut v, key, [Seg { text: text.trim().clone() }], 14.0, false, width)
+}
+
+const DIFF_LINES: u64 = 400
+
+fn draw_result(s: State, mut v: ui.View<Msg>, width: f32) {
+    let j = s.job
+    if j.task.is_empty() { return }
+    para(mut v, "task-was", "맡긴 일: ${j.task}", width)
+    if !j.problem.is_empty() { para(mut v, "trouble", j.problem, width) }
+    if !j.answer.is_empty() { para(mut v, "answer", j.answer, width) }
+    if !j.review.is_empty() { para(mut v, "review", "검사 결과: ${j.review}", width) }
+    draw_changes(j, s.shown, 0, mut v, width)
+}
+
+/// The changes of the main job, or of bot `at`, with the decision on them.
+fn draw_changes(j: Job, shown: u64, at: u64, mut v: ui.View<Msg>, width: f32) {
+    let t = theme()
+    if j.changes.len() == 0 { return }
+    let item = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) }
+    let off = v.style(item)
+    let on = v.style(item.with_bg(ui.Color.over_srgb(t.bg, t.accent, 0.35)))
+    v.col("files", ui.Box { w: .Fixed { pt: width }, gap: 1.0 }) { mut v =>
+        for i in 0..j.changes.len() {
+            let c = j.changes[i]
+            v.row_ix(i, ui.Box { style: if i == shown { on } else { off } }) { mut v =>
+                v.on_click(if at == 0 { Msg.Shown(i) } else { Msg.BotShown { at, i } })
+                v.label("${match c.kind { .New => "새 노트", .Edit => "수정", .Gone => "삭제" }}  ${c.path}")
+            }
+        }
+    }
+    if shown < j.changes.len() {
+        let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+        let same = v.style(ui.Style { color: .Some(t.muted), font: mono })
+        let added = v.style(ui.Style { color: .Some(ui.Color.srgb(120u8, 210u8, 140u8, 1.0)), font: mono })
+        let gone = v.style(ui.Style { color: .Some(ui.Color.srgb(240u8, 130u8, 130u8, 1.0)), font: mono })
+        let lines = j.changes[shown].diff.split("\n")
+        v.col("diff", ui.Box { w: .Fixed { pt: width }, gap: 2.0, pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(t.surface), radius: 6.0 }) }) { mut v =>
+            for i in 0..std.num.min<u64>(lines.len(), DIFF_LINES) {
+                let style = if lines[i].starts_with("+") { added } else if lines[i].starts_with("-") { gone } else { same }
+                v.text_box("d${i}", lines[i], .Fixed { pt: width - 16.0 }, .Hug, style)
+            }
+            // shortcut: shows 400 lines of a note's changes, page them when notes get longer
+            if lines.len() > DIFF_LINES { v.text("more", "${lines.len() - DIFF_LINES}줄이 더 있습니다.", same) }
+        }
+    }
+    v.row("decide", ui.Box { gap: 8.0 }) { mut v =>
+        press(mut v, "accept", "vault에 반영", if at == 0 { Msg.Accept } else { Msg.BotAccept(at) })
+        press(mut v, "discard", "버리기", if at == 0 { Msg.Discard } else { Msg.BotDiscard(at) })
+    }
+}
+
+fn choices(mut v: ui.View<Msg>, key: str, label: str, now: u64, count: u64, width: f32) {
+    let t = theme()
+    let item = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), bg: .Some(t.surface), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)) }
+    let off = v.style(item)
+    let on = v.style(item.with_bg(ui.Color.over_srgb(t.surface, t.accent, 0.35)))
+    v.row(key, ui.Box { w: .Fixed { pt: width }, gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fixed { pt: 36.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+        for ai in 0..count {
+            v.button_styled("ai${ai}", ai_name(ai), if ai == now { on } else { off }, if key == "writer" { Msg.Writer(ai) } else { Msg.Checker(ai) })
+        }
+    }
+}
+
+fn draw_links(s: State, mut v: ui.View<Msg>, width: f32) {
+    let t = theme()
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let ok = s.status.split("\n")
+    heading(mut v, "h-link", "연결", width)
+    for ai in 0..4u64 {
+        let state = if ai >= ok.len() || ok[ai].is_empty() { "확인하는 중" } else if ok[ai] == "yes" { "연결됨" } else if ai <= CODEX { "로그인이 필요하거나 설치되지 않음" } else { "API 키 없음" }
+        v.row("link${ai}", ui.Box { w: .Fixed { pt: width }, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("name", ai_name(ai), .Fixed { pt: 130.0 }, .Hug, v.style(ui.Style { color: .Some(t.text) }))
+            v.text_box("state", if ai <= CODEX { "구독 · $state" } else { state }, .Fixed { pt: 230.0 }, .Hug, muted)
+            if ai <= CODEX { press(mut v, "go", "로그인", .SignIn(ai)) } else { press(mut v, "go", "키 입력", .EnterKey(ai)) }
+        }
+        let wide = box_field(mut v, width)
+        if ai == CLAUDE_API { v.field("claude-model", "Claude API 모델", s.setup.claude_model, wide, |move x| .ClaudeModel(x)) }
+        if ai == OPEN_API {
+            v.field("url", "API 주소 (예: https://api.openai.com/v1)", s.setup.url, wide, |move x| .Url(x))
+            v.field("model", "모델 이름", s.setup.model, wide, |move x| .Model(x))
+        }
+    }
+    press(mut v, "refresh", "연결 상태 다시 확인", .Refresh)
+}

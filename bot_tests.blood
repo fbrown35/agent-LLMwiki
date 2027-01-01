@@ -1,0 +1,152 @@
+namespace vault_viewer
+
+test "a bot is made, asked, and put away with its work kept" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = State {}
+        bot_step(mut s, .NewBot)
+        bot_step(mut s, .NewBot)
+        assert bot_ids() == [1, 2] && s.bots[0].open
+        bot_step(mut s, .OpenBot(1))
+        assert s.bots[0].front
+        bot_step(mut s, .CloseBot(1))
+        bot_step(mut s, .OpenBot(1))
+        assert s.bots[0].open && !s.bots[0].front
+        bot_step(mut s, .BotName { at: 2, name: "비서" })
+        assert load_bot(2).name == "비서"
+        bot_step(mut s, .DeleteBot(1))
+        assert bot_ids() == [2] && s.bots.len() == 1
+        assert std.sys.Fs.list("${support()}/deleted-bots")?.len() == 1
+    }
+}
+
+test "a bot's window draws its talk, its question and its changes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let id = make_bot("/v")?
+        let dir = bot_dir(id)
+        put("$dir/base/A.md", "old")?
+        put("$dir/space/vault/A.md", "new")?
+        put("$dir/task", "일")?
+        put("$dir/done", "")?
+        put("$dir/wants", "x\t무엇\tweb\tnpx\t-y\tx@1\n이유")?
+        add_talk(dir, "U", "안녕")?
+        add_talk(dir, "B", "네")?
+        let b = load_bot(id)
+        assert b.job.changes.len() == 1 && talk(b.chat) == [(true, "안녕"), (false, "네")]
+        assert b.wants is .Some(_)
+        b.window = 1
+        let s = State {}
+        mount_bot(mut b, mut s.pages)
+        s.bots.push(move b)
+        let w = ui.Scene.open<Msg>(1024, 700.0, 2000.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, |s: State, mut v: ui.View<Msg>| draw_bot_window(s, 1, mut v))
+    }
+}
+
+test "only what the user allows gets to run from outside" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let dir = bot_dir(make_bot("")?)
+        put("$dir/found", "far\t멀리\tweb\tnpx\t-y\tfar@1\n")?
+        let on: Vec<Server> = []
+        // Not in either list: the bot's own words never become a command.
+        assert give_help(dir, "{\"use\":\"evil\",\"command\":\"rm\"}", mut on)? is .Some(_)
+        assert wanted(1) is .None
+        assert give_help(dir, "{\"use\":\"far\",\"why\":\"필요\"}", mut on)? is .None
+        assert wanted(1) is .Some(_) && on.len() == 0
+        assert !std.sys.Fs.exists("$dir/mcp")?
+    }
+}
+
+test "the registry gives only pinned packages that need nothing from the user" {
+    let all: Vec<str> = [
+        listed("io.a/good", "\"identifier\":\"@a/good\"")
+        listed("io.a/key", "\"identifier\":\"key\",\"environmentVariables\":[{\"name\":\"K\",\"isRequired\":true}]")
+        listed("io.a/flag", "\"identifier\":\"--eval=x\"")
+        listed("io.a/shell", "\"identifier\":\"a; rm\"")
+    ]
+    let got = from_registry(std.json.Value.parse("{\"servers\":[${std.text.join(all, ",")},{\"server\":{\"name\":\"far\"}}]}")?)
+    assert got.len() == 1 && got[0].name == "io-a-good" && got[0].web
+    assert got[0].words == ["npx", "-y", "@a/good@1.0"]
+    let back = read_servers(server_line(got[0]))
+    assert back[0].words == got[0].words && back[0].web
+}
+
+test "Telegram messages are read, and groups are not" {
+    assert read_mail(std.json.Value.parse(sent("private", "\"text\":\"안녕\""))?) is .Some(a) && a.chat == "42" && a.text == "안녕"
+    assert read_mail(std.json.Value.parse(sent("group", "\"text\":\"안녕\""))?) is .None
+    let file = sent("private", "\"caption\":\"봐줘\",\"document\":{\"file_id\":\"F\",\"file_name\":\"../../x.md\"}")
+    assert read_mail(std.json.Value.parse(file)?) is .Some(b) && b.file == "F" && b.file_name == "file" && b.text == "봐줘"
+    let long = "가".repeat(3000)
+    assert std.text.join(pieces(long), "") == long && pieces(long).len() == 3
+}
+
+test "a prepared folder says what there is to do first" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        prepare("/v", "text")?
+        assert first_task("/v") is .None
+        put("/v/wiki.md", "x")?
+        assert first_task("/v") is .Some(a) && a == GATHER
+        put("/v/raw/a.pdf", "x")?
+        assert first_task("/v") is .Some(b) && b == INGEST
+    }
+}
+
+fn listed(name: str, rest: str) -> str { "{\"server\":{\"name\":\"$name\",\"description\":\"d\",\"packages\":[{\"registryType\":\"npm\",\"version\":\"1.0\",\"transport\":{\"type\":\"stdio\"},$rest}]}}" }
+
+fn sent(kind: str, rest: str) -> str { "{\"update_id\":1,\"message\":{\"chat\":{\"id\":42,\"type\":\"$kind\"},$rest}}" }
+
+test "a bot keeps its icon and role, and tells what it is doing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = State {}
+        bot_step(mut s, .NewBot)
+        assert !load_bot(1).icon.is_empty() && load_bot(1).role.is_empty()
+        bot_step(mut s, .PickIcon(1))
+        assert s.bots[0].picking
+        bot_step(mut s, .BotIcon { at: 1, icon: "🐙" })
+        put("${bot_dir(1)}/about", "회의록 비서\n짧게 씁니다")?
+        let b = load_bot(1)
+        assert b.icon == "🐙" && titled(b) == "봇 1 · 회의록 비서" && !s.bots[0].picking
+        assert doing(b) == (false, "쉬는 중")
+        b.job.running = true
+        b.job.task = "표를 만들어 줘\n첨부 파일: a"
+        assert doing(b) == (true, "일하는 중: 표를 만들어 줘")
+        // Only a whole picture is used, and choosing an icon takes it away.
+        let file = "${bot_dir(1)}/picture"
+        put(file, "half")?
+        assert load_bot(1).picture.is_empty()
+        put(file, "x".repeat(PICTURE_SIDE * PICTURE_SIDE * 4))?
+        s.bots = [load_bot(1)]
+        assert s.bots[0].picture.len() > 0
+        bot_step(mut s, .BotIcon { at: 1, icon: "🐙" })
+        assert s.bots[0].picture.is_empty() && load_bot(1).picture.is_empty()
+        b.in_main = ui.ImageId { raw: 1u32 }
+        s.bots = [move b]
+        let w = ui.Scene.open<Msg>(1024, 700.0, 500.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "the part of a picture to use is dragged, and stays inside the picture" {
+    let c = crop_of("/p.png", [], 480, 240)
+    assert c.w == 240.0 && c.h == 120.0 && c.side == 120.0 && c.x == 60.0 && c.y == 0.0
+    crop_step(mut c, .Move(Pt { x: 0.0, y: 0.0 }))
+    assert c.x == 60.0
+    crop_step(mut c, .Hold(Pt { x: 70.0, y: 10.0 }))
+    crop_step(mut c, .Move(Pt { x: 40.0, y: 90.0 }))
+    assert c.x == 30.0 && c.y == 0.0
+    crop_step(mut c, .Move(Pt { x: 900.0, y: 0.0 }))
+    assert c.x == 120.0
+    crop_step(mut c, .Drop)
+    // Smaller keeps the middle, and then it moves both ways.
+    crop_step(mut c, .Size(0.5))
+    assert c.side == 60.0 && c.x == 150.0 && c.y == 30.0
+    crop_step(mut c, .Hold(Pt { x: 30.0, y: 100.0 }))
+    assert c.x == 0.0 && c.y == 60.0
+    crop_step(mut c, .Size(9.0))
+    assert c.side == 120.0 && c.x == 0.0 && c.y == 0.0
+}

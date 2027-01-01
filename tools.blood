@@ -1,0 +1,182 @@
+/// What bots work with: Python for documents, skills, and MCP servers, which are other people's
+/// programs and so run shut in by `mcp.sb`.
+namespace vault_viewer
+
+/// One server: a name, what it is for, whether it gets the network, and its command.
+pub struct Server { pub name: str, pub about: str, pub web: bool, pub words: Vec<str> }
+
+/// A line of such a list: the parts, with tabs between.
+pub fn read_servers(text: str) -> Vec<Server> {
+    let out: Vec<Server> = []
+    for line in text.split("\n") {
+        let p = line.split("\t")
+        if p.len() < 4 { continue }
+        let words: Vec<str> = []
+        for i in 3..p.len() { words.push(p[i].clone()) }
+        out.push(Server { name: p[0].clone(), about: p[1].clone(), web: p[2] != "local", words: move words })
+    }
+    out
+}
+
+pub fn server_line(s: Server) -> str {
+    let about = s.about.replace("\t", " ").replace("\n", " ")
+    "${s.name}\t$about\t${if s.web { "web" } else { "local" }}\t${std.text.join(s.words, "\t")}"
+}
+
+fn find_server(list: [Server], name: str) -> Option<Server> {
+    for s in list { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+fn tools_dir() -> str needs { std.sys.Env } { "${support()}/tools" }
+
+/// Where a Python environment keeps its programs.
+fn tools_bin() -> str needs { std.sys.Env } { "${tools_dir()}/${if on_windows() { "Scripts" } else { "bin" }}" }
+
+/// Installs the pinned document libraries once. The lock keeps two bots from doing it together.
+fn ensure_tools() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let dir = tools_dir()
+    if std.sys.Fs.exists("$dir/ready") ?? false { return }
+    std.sys.Fs.make_dir_all(support()) catch { _ => {} }
+    let fd = std.sys.Fs.open("$dir.lock", .ReadWriteCreate) catch { _ => fail Trouble { text: "문서 도구를 설치할 수 없습니다." } }
+    defer { std.sys.Fs.close(move fd) catch { _ => {} } }
+    std.sys.Fs.lock(fd, .Exclusive) catch { _ => fail Trouble { text: "문서 도구를 설치할 수 없습니다." } }
+    // Done by another while this one waited.
+    if std.sys.Fs.exists("$dir/ready") ?? false { return }
+    let python = "${tools_bin()}/python${if on_windows() { ".exe" } else { "" }}"
+    let steps: Vec<Vec<str>> = [["uv", "venv", "-q", "--clear", "--python", "3.12", dir.clone()], ["uv", "pip", "install", "-q", "--python", python, "-r", resource("tools.txt")]]
+    for words in steps {
+        let c = program(words)
+        std.sys.timeout(mut c, 900_000_000_000)
+        let _ = done(c, "문서 도구(uv 필요)")?
+    }
+    std.sys.write_text("$dir/ready", "") catch { _ => {} }
+}
+
+/// Formats an AI cannot read by itself.
+pub fn is_office(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for end in [".pdf", ".docx", ".xlsx", ".pptx"] { if low.ends_with(end) { return true } }
+    false
+}
+
+/// Writes the text of `file` beside it, as Markdown.
+fn write_as_text(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    ensure_tools()?
+    let c = program(["${tools_bin()}/markitdown${if on_windows() { ".exe" } else { "" }}", file.clone(), "-o", "$file.md"])
+    std.sys.timeout(mut c, 300_000_000_000)
+    let _ = done(c, "글 뽑기")?
+}
+
+// ---- MCP ----
+
+fn store_of(s: Server) -> str needs { std.sys.Env } { "${support()}/mcp/${s.name}" }
+
+/// The whole command that runs `s` shut in: it writes in `space` and its own store only.
+fn shut_in(s: Server, space: str, web: bool) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let home = home()
+    let store = store_of(s)
+    let out: Vec<str> = ["/usr/bin/sandbox-exec", "-D", "SPACE=$space", "-D", "STORE=$store", "-D", "USER=$home"
+        "-D", if web { "NET=yes" } else { "NET=no" }, "-f", resource("mcp.sb")
+        "/usr/bin/env", "-i", "HOME=$store", "TMPDIR=$store/tmp", "PATH=${search_path()}", "LANG=en_US.UTF-8"
+        "UV_PYTHON=3.12", "UV_PYTHON_INSTALL_DIR=$home/.local/share/uv/python", "MEMORY_FILE_PATH=$space/memory.json"]
+    if !web { out.push("UV_OFFLINE=1"); out.push("npm_config_offline=true") }
+    for w in s.words { out.push(w.replace("{space}", space)) }
+    out
+}
+
+const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"vault-viewer\",\"version\":\"1\"}}}"
+
+/// Downloads `s` if needed, then checks that it answers the way it will be run.
+fn warm(s: Server, space: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let store = store_of(s)
+    if std.sys.Fs.exists("$store/ready") ?? false { return }
+    std.sys.Fs.make_dir_all("$store/tmp") catch { _ => fail Trouble { text: "${s.name}: 폴더를 만들 수 없습니다." } }
+    // With nothing to read it stops by itself, once it is installed.
+    let get = std.sys.command("/bin/sh")
+    get.args = ["-c", "\"$$@\" </dev/null >/dev/null", "sh"]
+    for w in shut_in(s, space, true) { get.args.push(w.clone()) }
+    std.sys.in_dir(mut get, space)
+    std.sys.timeout(mut get, 240_000_000_000)
+    let _ = done(get, s.name) catch { _ => "" }
+    let try_it = std.sys.command("/bin/sh")
+    try_it.args = ["-c", "{ printf '%s\\n' \"$$0\"; sleep 8; } | \"$$@\"", HELLO]
+    for w in shut_in(s, space, s.web) { try_it.args.push(w.clone()) }
+    std.sys.in_dir(mut try_it, space)
+    std.sys.timeout(mut try_it, 60_000_000_000)
+    let out = std.sys.Process.run_status(try_it) catch { _ => fail Trouble { text: "${s.name}: 실행할 수 없습니다." } }
+    if !out.stdout.contains("\"serverInfo\"") { fail Trouble { text: "${s.name} MCP를 켤 수 없습니다. ${tail(out.stderr.trim(), 300)}" } }
+    std.sys.write_text("$store/ready", "") catch { _ => {} }
+}
+
+/// Letters that can be in a package's name; anything else could mean something to the installer.
+fn is_plain(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        let c = b.to_u32()
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 47 || c == 64 || c == 95 || c == 43
+        if !ok { return false }
+    }
+    !s.is_empty() && !s.starts_with("-")
+}
+
+/// The servers in an answer of the official registry that this Mac can run as they are: a pinned
+/// npm or PyPI package that asks for no key and no options.
+pub fn from_registry(reply: std.json.Value) -> Vec<Server> {
+    let out: Vec<Server> = []
+    let .Some(list) = reply.get_view("servers") else { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let .Some(v) = item.get_view("server") else { continue }
+        let .Some(packages) = v.get_view("packages") else { continue }
+        for k in 0..packages.len() {
+            let .Some(p) = packages.at_view(k) else { continue }
+            let id = field(p, "identifier")
+            let version = field(p, "version")
+            let stdio = if p.get_view("transport") is .Some(t) { field(t, "type") == "stdio" } else { false }
+            if !stdio || !is_plain(id) || !is_plain(version) || asks(p, "environmentVariables") || asks(p, "packageArguments") { continue }
+            let words: Vec<str> = match field(p, "registryType") {
+                "npm" => ["npx", "-y", "$id@$version"]
+                "pypi" => ["uvx", "$id==$version"]
+                _ => continue
+            }
+            // The AIs take only these letters in a server's name.
+            let name = ""
+            for b in std.bytes.of_str(field(v, "name")) {
+                let c = b.to_u32()
+                name.push(if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { std.text.from_utf8([b]) ?? "-" } else { "-" })
+            }
+            if name.is_empty() || name.len() > 50 || !(find_server(out, name) is .None) { continue }
+            out.push(Server { name: move name, about: field(v, "description"), web: true, words: move words })
+        }
+    }
+    out
+}
+
+fn asks(p: std.json.Value, key: str) -> bool {
+    let .Some(list) = p.get_view(key) else { return false }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(x) && x.get_view("isRequired") is .Some(must) && (must.as_bool() ?? false) { return true }
+    }
+    false
+}
+
+fn search_registry(what: str) -> Vec<Server> needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    let c = curl()
+    c.args = ["-qfsS", "--max-time", "30", "-G", "--data-urlencode", "search=$what", "-d", "limit=100", "-d", "version=latest", "https://registry.modelcontextprotocol.io/v0/servers"]
+    let text = done(c, "MCP 목록")?
+    from_registry(std.json.Value.parse(text) catch { _ => fail Trouble { text: "MCP 목록을 읽을 수 없습니다." } })
+}
+
+// ---- skills ----
+
+/// Name and purpose of each skill in `dir`, one to a line.
+pub fn skill_list(dir: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for e in std.sys.Fs.list(dir) catch { _ => return "" } {
+        let text = std.sys.Fs.read_text("$dir/${e.name}/SKILL.md") catch { _ => continue }
+        for line in text.split("\n") {
+            if line.starts_with("description:") { out = "$out- ${e.name}: ${line.replace("description:", "").trim()}\n"; break }
+        }
+    }
+    out
+}
