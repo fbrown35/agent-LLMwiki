@@ -38,6 +38,8 @@ pub struct Bot {
     pub job: Job = Job {}
     pub chat: str = ""
     pub wants: Option<(Server, str)> = .None
+    /// The skills and servers from outside that the user has allowed.
+    pub allowed: Vec<Server> = []
     pub link: Link = Link {}
     /// Not a bot but a place where the folder's bots talk.
     pub room: bool = false
@@ -232,6 +234,7 @@ fn refresh_bot(mut b: Bot) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     take_repeat(mut b)
     b.memory = (std.sys.Fs.read_text("$dir/space/memory.md") ?? "").trim().clone()
     b.skills = own_skills(dir)
+    b.allowed = allowed(dir)
     b.outs = []
     for o in outputs(dir) { let (path, _) = o; b.outs.push(path.clone()) }
     b.shown = 0
@@ -242,7 +245,7 @@ fn refresh_bot(mut b: Bot) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
 fn stamp(dir: str) -> str needs { std.sys.Fs } {
     let out = ""
-    for name in ["task", "log", "done", "wants", "chat", "telegram", "space/memory.md", REPEAT] {
+    for name in ["task", "log", "done", "wants", "chat", "telegram", "space/memory.md", REPEAT, "skills", "mcp"] {
         let s = std.sys.Fs.stat("$dir/$name") catch { _ => { out = "$out-"; continue } }
         out = "$out ${s.len} ${s.modified.ns}"
     }
@@ -286,7 +289,7 @@ pub fn bot_step(mut s: State, msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys
             return
         }
         .OpenBot(at) | .CloseBot(at) | .DeleteBot(at) | .SendBot(at) | .StopBot(at) | .BotAccept(at) | .BotDiscard(at) | .LinkBot(at) | .CutBot(at) | .PickIcon(at)  | .ClearAsk(at) | .TakeGhost(at) | .HideRoutines(at) => at
-        .BotName { at, .. } | .TuneBot { at, .. } | .BotAi { at, .. } | .BotAbout { at, .. } | .BotIcon { at, .. } | .BotPicture { at, .. } | .BotCrop { at, .. } | .BotShown { at, .. } | .Allow { at, .. } | .GiveBot { at, .. } | .BotRoutine { at, .. } | .ShowSteps { at, .. } | .SendQueued { at, .. } | .DropQueued { at, .. } => at
+        .BotName { at, .. } | .TuneBot { at, .. } | .BotAi { at, .. } | .BotAbout { at, .. } | .BotIcon { at, .. } | .BotPicture { at, .. } | .BotCrop { at, .. } | .BotShown { at, .. } | .Allow { at, .. } | .TakeAway { at, .. } | .GiveBot { at, .. } | .BotRoutine { at, .. } | .ShowSteps { at, .. } | .SendQueued { at, .. } | .DropQueued { at, .. } => at
         _ => return
     }
     if s.voice is .Some(voice) && voice.at == at && (msg is .SendBot(_) || msg is .CloseBot(_) || msg is .DeleteBot(_)) { hush(mut s) }
@@ -410,6 +413,11 @@ fn act(mut b: Bot, mut pages: u64, msg: Msg) needs { std.sys.Env, std.sys.Fs, st
             let note = b.notice.clone()
             refresh_bot(mut b)
             b.notice = note
+        }
+        .TakeAway { name, skill, .. } => {
+            if b.job.running { b.notice = "일하는 동안에는 지울 수 없습니다."; return }
+            take_away(dir, name, skill) catch { _ => b.notice = "지울 수 없습니다." }
+            b.allowed = allowed(dir)
         }
         .LinkBot(_) => { let _ = start_worker(["--token", "${b.id}"]) catch { Trouble { text } => { b.notice = text; 0u64 } } }
         .CutBot(_) => {
@@ -683,13 +691,7 @@ fn draw_talk(b: Bot, bots: [Bot], mut v: ui.View<Msg>, dark: bool, width: f32) {
         if !b.job.running && !b.job.problem.is_empty() { notice_box(mut v, dark, "trouble", b.job.problem, width, true) }
         if b.wants is .Some(both) {
             let (server, why) = both
-            section(mut v, dark, "wanted", "외부 프로그램을 써도 될까요?", "다른 사람이 만든 프로그램입니다.", width) { mut v =>
-                para(mut v, dark, "wants", "${server.name}: ${server.about}\n실행할 명령: ${std.text.join(server.words, " ")}\n봇이 말한 이유: $why\n\n이 봇의 폴더만 읽고 쓸 수 있게 가두지만 인터넷은 쓸 수 있어, 봇 폴더의 내용(vault 사본 포함)이 밖으로 나갈 수 있습니다.", width - CARD_IN * 2.0)
-                v.row("allow", ui.Box { gap: 8.0 }) { mut v =>
-                    press(mut v, dark, "yes", "허락", .Allow { at: id, yes: true })
-                    press(mut v, dark, "no", "거절", .Allow { at: id, yes: false })
-                }
-            }
+            draw_wanted(b, server, why, mut v, dark, width)
         }
         if b.job.changes.len() > 0 && !b.job.review.is_empty() { notice_box(mut v, dark, "review", "검사 결과: ${b.job.review}", width, false) }
         draw_changes(b.job, b.shown, id, mut v, dark, width)
@@ -749,6 +751,7 @@ fn draw_tuning(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
                     press(mut v, dark, "out", "만든 파일 보기", .ShowOut(id))
                 }
             }
+            draw_allowed(b, mut v, dark, width)
             draw_memory(b, mut v, dark, width)
         }
         section(mut v, dark, "telegram", "텔레그램", "앱이 켜져 있는 동안 텔레그램에서도 이 봇과 대화합니다.", width) { mut v =>

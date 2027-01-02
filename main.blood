@@ -71,6 +71,8 @@ pub enum Msg {
     BotAccept(u64)
     BotDiscard(u64)
     Allow { at: u64, yes: bool }
+    TakeAway { at: u64, name: str, skill: bool }
+    ShowNewSkill(u64)
     ShowOut(u64)
     LinkBot(u64)
     CutBot(u64)
@@ -653,6 +655,7 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             if picked is .Some(to) { tell_bot(mut s, at, save_made("${bot_dir(of)}/space/out/$path", slashed(to))) }
             return
         }
+        .ShowNewSkill(at) => { ui.desktop.reveal_file("${bot_dir(at)}/new-skill/SKILL.md") catch { _ => {} }; return }
         // The memory lies beside it.
         .ShowMemory(at) => { ui.desktop.reveal_file("${bot_dir(at)}/space/skills") catch { _ => {} }; return }
         .Pick => {}

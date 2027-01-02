@@ -19,8 +19,9 @@ fn memory_part(space: str, long: bool) -> str needs { std.sys.Fs } {
 /// The skills a bot made itself, beside the ones that come with the app.
 fn own_skills(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
     let out: Vec<str> = []
+    let fetched = read_servers(std.sys.Fs.read_text("$dir/skills") ?? "")
     for e in std.sys.Fs.list("$dir/space/skills") catch { _ => return out } {
-        if (std.sys.Fs.exists("$dir/space/skills/${e.name}/SKILL.md") ?? false) && !(std.sys.Fs.exists("${resource("skills")}/${e.name}") ?? true) { out.push(e.name.clone()) }
+        if (std.sys.Fs.exists("$dir/space/skills/${e.name}/SKILL.md") ?? false) && !(std.sys.Fs.exists("${resource("skills")}/${e.name}") ?? true) && find_server(fetched, e.name) is .None { out.push(e.name.clone()) }
     }
     out.sort()
     out
@@ -33,7 +34,7 @@ pub fn copy_bot(id: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { std.sy
     let new = make_bot(std.sys.Fs.read_text("$from/root")?)?
     let to = bot_dir(new)
     std.sys.write_text("$to/name", "${std.sys.Fs.read_text("$from/name")?} 복사본")?
-    for name in ["ai", "about", "icon", "picture", "space/memory.md"] { if std.sys.Fs.exists("$from/$name")? { copy_file("$from/$name", "$to/$name")? } }
+    for name in ["ai", "about", "icon", "picture", "skills", "space/memory.md"] { if std.sys.Fs.exists("$from/$name")? { copy_file("$from/$name", "$to/$name")? } }
     copy_tree("$from/space/skills", "$to/space/skills", true, false)?
     new
 }

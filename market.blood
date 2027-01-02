@@ -1,0 +1,313 @@
+/// Skills and MCP servers from repositories of other people. A bot asks for them in need.json; what
+/// it may get is looked up here, and nothing goes to the bot before the user has allowed it.
+namespace vault_viewer
+
+// A skill waits, and is listed, as a `Server` whose command is `skill`, its repository, its folder
+// there, its commit, and what it holds. No such thing ever gets into the list of what runs.
+const SKILL: str = "skill"
+
+fn is_skill(s: Server) -> bool { s.words.len() > 2 && s.words[0] == SKILL }
+
+const FILES_MOST: u64 = 150
+const BYTES_MOST: u64 = 10_000_000
+
+/// `owner/name` of a GitHub repository, from that or its address.
+fn repo_of(text: str) -> Option<str> {
+    let rest = text.trim().clone()
+    for start in ["https://", "www.", "github.com/"] { if rest.starts_with(start) { rest = rest[start.len()..rest.len()].clone() } }
+    let parts = rest.split("/")
+    if parts.len() < 2 { return .None }
+    let name = if parts[1].ends_with(".git") { parts[1][0..parts[1].len() - 4].clone() } else { parts[1].clone() }
+    for p in [parts[0].clone(), name.clone()] { if !is_plain(p) || p.contains("@") || p == "." || p == ".." { return .None } }
+    .Some("${parts[0]}/$name")
+}
+
+/// Bytes that mean something in an address, written out.
+fn in_address(path: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(path) {
+        let c = b.to_u64()
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 47 || c == 95 || c == 126
+        if plain { out.push(std.text.from_utf8([b]) ?? "") } else { out = "$out%${hex[c / 16..c / 16 + 1]}${hex[c % 16..c % 16 + 1]}" }
+    }
+    out
+}
+
+/// What a skill says it is for, also when that goes over several lines.
+fn purpose(text: str) -> str {
+    let out = ""
+    let inside = false
+    for line in text.split("\n") {
+        if inside {
+            if !line.starts_with(" ") && !line.starts_with("\t") { break }
+            out = "$out ${line.trim()}"
+        } else if line.starts_with("description:") {
+            inside = true
+            out = line[12..line.len()].trim().clone()
+            if out == ">" || out == "|" || out == ">-" || out == "|-" { out = "" }
+        }
+    }
+    out = out.replace("\r", "").replace("\t", " ").trim().clone()
+    if out.len() > 1 && (out.starts_with("\"") || out.starts_with("'")) && out.ends_with(out[0..1]) { out = out[1..out.len() - 1].clone() }
+    cut_to(out, 500)
+}
+
+fn download(url: str, more: [str], what: str) -> str needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    let c = curl()
+    c.args = ["-qgfsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "30"]
+    for m in more { c.args.push(m.clone()) }
+    c.args.push(url.clone())
+    done(c, what)?
+}
+
+fn load_json(url: str, more: [str], what: str) -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    std.json.Value.parse(download(url, more, what)?) catch { _ => fail Trouble { text: "$what: 답을 읽을 수 없습니다." } }
+}
+
+// ---- finding ----
+
+/// The skills in an answer of skills.sh, which lists those of many GitHub repositories.
+fn from_skills(reply: std.json.Value) -> Vec<Server> {
+    let out: Vec<Server> = []
+    let .Some(list) = reply.get_view("skills") else { return out }
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        let .Some(repo) = repo_of(field(v, "source")) else { continue }
+        let name = field(v, "skillId")
+        if !is_plain(name) || name.contains("/") { continue }
+        let count = if v.get_view("installs") is .Some(n) { "$n" } else { "0" }
+        out.push(Server { name: "$repo/$name", about: "설치 $count번", web: true, words: [SKILL, repo, name] })
+    }
+    out
+}
+
+/// The folders of a repository that hold a skill; "" is the repository itself.
+fn skill_folders(tree: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = tree.get_view("tree") else { return out }
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        let path = field(v, "path")
+        if path == "SKILL.md" { out.push("") } else if path.ends_with("/SKILL.md") { out.push(path[0..path.len() - 9].clone()) }
+    }
+    out
+}
+
+/// The folder of the skill called `want`. Some lists put the owner's name before the folder's.
+fn folder_of(folders: [str], want: str) -> Option<str> {
+    for f in folders { if f == want { return .Some(f.clone()) } }
+    for exact in [true, false] {
+        let best: Option<str> = .None
+        for f in folders {
+            let name = base_name(f)
+            if f.is_empty() || !(if exact { name == want } else { want.ends_with("-$name") }) { continue }
+            if best is .Some(b) && b.len() <= f.len() { continue }
+            best = .Some(f.clone())
+        }
+        if !(best is .None) { return best }
+    }
+    if folders.len() == 1 { .Some(folders[0].clone()) } else { .None }
+}
+
+/// The files of the skill in `folder`, as paths in it; links and hidden files are left out.
+fn skill_files(tree: std.json.Value, folder: str) -> Vec<str> fails { Trouble } {
+    let out: Vec<str> = []
+    let bytes: u64 = 0
+    let start = if folder.is_empty() { "" } else { "$folder/" }
+    let .Some(list) = tree.get_view("tree") else { return out }
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        let path = field(v, "path")
+        if field(v, "type") != "blob" || !field(v, "mode").starts_with("100") || !path.starts_with(start) { continue }
+        let rel = path[start.len()..path.len()].clone()
+        if !is_inside(rel) || rel.contains("\"") { continue }
+        if v.get_view("size") is .Some(n) { bytes += std.num.parse_u64("$n") ?? BYTES_MOST }
+        out.push(rel)
+        if out.len() > FILES_MOST || bytes > BYTES_MOST { fail Trouble { text: "스킬이 너무 큽니다(파일 ${FILES_MOST}개, 10MB까지)." } }
+    }
+    out
+}
+
+/// npm's packages that say they are MCP servers. npm does not tell which need a key; such a one
+/// fails when it is tried.
+fn from_npm(reply: std.json.Value) -> Vec<Server> {
+    let out: Vec<Server> = []
+    let .Some(list) = reply.get_view("objects") else { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let .Some(p) = item.get_view("package") else { continue }
+        let id = field(p, "name")
+        let version = field(p, "version")
+        if !is_plain(id) || !is_plain(version) || !std.text.ascii_lower_str(id).contains("mcp") { continue }
+        let count = if item.get_view("downloads") is .Some(d) && d.get_view("monthly") is .Some(n) { "$n" } else { "0" }
+        let name = server_name(id.replace("@", ""))
+        if name.is_empty() || !(find_server(out, name) is .None) { continue }
+        out.push(Server { name, about: "${field(p, "description")} (npm, 한 달에 $count번 내려받음, 마지막 버전 ${field(p, "date").split("T")[0]})", web: true, words: ["npx", "-y", "$id@$version"] })
+    }
+    out
+}
+
+/// MCP servers from the official registry and npm. One of them is enough to go on.
+fn search_servers(what: str) -> Vec<Server> needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    let problem = ""
+    let out = search_registry(what) catch { Trouble { text } => { problem = text; [] } }
+    let more = load_json("https://registry.npmjs.org/-/v1/search", ["-G", "--data-urlencode", "text=$what keywords:mcp", "-d", "size=20"], "npm") catch {
+        Trouble { text } => { if !problem.is_empty() { fail Trouble { text: "$problem $text" } }; return out }
+    }
+    for s in from_npm(more) { if find_server(out, s.name) is .None { out.push(s.clone()) } }
+    out
+}
+
+const GITHUB: str = "https://api.github.com/repos"
+
+fn commit_of(repo: str) -> str needs { std.sys.Env, std.sys.Process } fails { Trouble } {
+    let commit = download("$GITHUB/$repo/commits/HEAD", ["-H", "Accept: application/vnd.github.sha"], "GitHub($repo)")?.trim().clone()
+    if commit.len() != 40 || !is_plain(commit) { fail Trouble { text: "GitHub($repo): 답을 읽을 수 없습니다." } }
+    commit
+}
+
+/// Downloads skill `s` into the bot's folder, where the bot cannot reach it, for the user to look at.
+fn fetch_skill(dir: str, s: Server) -> Server needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let repo = s.words[1].clone()
+    let commit = commit_of(repo)?
+    let tree = load_json("$GITHUB/$repo/git/trees/$commit?recursive=1", [], "GitHub($repo)")?
+    let .Some(folder) = folder_of(skill_folders(tree), s.words[2]) else { fail Trouble { text: "$repo 저장소에서 ${s.words[2]} 스킬을 찾지 못했습니다." } }
+    let files = skill_files(tree, folder)?
+    let new = "$dir/new-skill"
+    drop_new(dir) catch { _ => fail Trouble { text: "봇 폴더에 쓸 수 없습니다." } }
+    let c = curl()
+    c.args = ["-qgfsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "120", "--create-dirs", "--fail-early"]
+    let scripts: u64 = 0
+    for f in files {
+        let low = std.text.ascii_lower_str(f)
+        for end in [".py", ".sh", ".js", ".mjs", ".ts", ".rb", ".ps1", ".bat", ".exe"] { if low.ends_with(end) { scripts += 1 } }
+        for w in ["-o", "$new/$f", "https://raw.githubusercontent.com/$repo/$commit/${in_address(if folder.is_empty() { f.clone() } else { "$folder/$f" })}"] { c.args.push(w.clone()) }
+    }
+    std.sys.timeout(mut c, 300_000_000_000)
+    let _ = done(c, "GitHub($repo)")?
+    let text = std.sys.Fs.read_text("$new/SKILL.md") catch { _ => fail Trouble { text: "$repo: SKILL.md를 읽을 수 없습니다." } }
+    Server { name: server_name(base_name(if folder.is_empty() { repo.clone() } else { folder.clone() })), about: purpose(text), web: true
+        words: [SKILL, repo, if folder.is_empty() { "." } else { folder }, commit, "파일 ${files.len()}개${if scripts > 0 { ", 그중 프로그램 $scripts개" } else { "" }}"] }
+}
+
+fn drop_new(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$dir/new-skill")? { std.sys.Fs.remove_tree("$dir/new-skill")? }
+}
+
+// ---- keeping ----
+
+/// Gives the bot the skill that the user has just allowed, and returns the name of its folder.
+fn add_skill(dir: str, s: Server) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let all = read_servers(std.sys.Fs.read_text("$dir/skills") ?? "")
+    let name = s.name.clone()
+    // One of the app's, or the bot's own, is not written over; the same one is, by its newer self.
+    let same = if find_server(all, name) is .Some(x) { x.words[1] == s.words[1] } else { false }
+    if !same && ((std.sys.Fs.exists("$dir/space/skills/$name") ?? false) || (std.sys.Fs.exists("${resource("skills")}/$name") ?? false)) { name = "${server_name(s.words[1])}-$name" }
+    let to = "$dir/space/skills/$name"
+    if std.sys.Fs.exists(to)? { std.sys.Fs.remove_tree(to)? }
+    copy_tree("$dir/new-skill", to, false, false)?
+    drop_new(dir)?
+    let lines = ""
+    for x in all { if x.name != name { lines = "$lines${server_line(x)}\n" } }
+    std.sys.write_text("$dir/skills", "$lines${server_line(Server { name: name.clone(), ..s.clone() })}\n")?
+    name
+}
+
+/// What the user has allowed the bot: skills, then servers.
+fn allowed(dir: str) -> Vec<Server> needs { std.sys.Fs } {
+    let out = read_servers(std.sys.Fs.read_text("$dir/skills") ?? "")
+    for s in read_servers(std.sys.Fs.read_text("$dir/mcp") ?? "") { out.push(s.clone()) }
+    out
+}
+
+/// Takes a skill or a server away from the bot.
+fn take_away(dir: str, name: str, skill: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = if skill { "$dir/skills" } else { "$dir/mcp" }
+    let lines = ""
+    let had = false
+    for s in read_servers(std.sys.Fs.read_text(file) ?? "") { if s.name == name { had = true } else { lines = "$lines${server_line(s)}\n" } }
+    if !had { return }
+    if skill && (std.sys.Fs.exists("$dir/space/skills/$name")?) { std.sys.Fs.remove_tree("$dir/space/skills/$name")? }
+    std.sys.write_text(file, lines)?
+}
+
+/// What to tell a bot that asked for skills; `.None` when it asks for something else. What it picks
+/// afterwards goes through `give_help`.
+fn find_skills(dir: str, v: std.json.Value) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let what = field(v, "skill").trim().clone()
+    let place = field(v, "repo")
+    if what.is_empty() && place.is_empty() { return .None }
+    let found: Vec<Server> = []
+    if !place.is_empty() {
+        let .Some(repo) = repo_of(place) else { return .Some("repo는 GitHub 저장소의 owner/name이거나 주소여야 합니다.") }
+        say(dir, "$repo 저장소를 보는 중")
+        let tree = load_json("$GITHUB/$repo/git/trees/HEAD?recursive=1", [], "GitHub($repo)") catch { Trouble { text } => return .Some(text) }
+        for f in skill_folders(tree) {
+            if found.len() == 100 { break }
+            if f.contains("\t") || f.contains("\n") { continue }
+            found.push(Server { name: if f.is_empty() { repo.clone() } else { "$repo/$f" }, about: "", web: true, words: [SKILL, repo.clone(), f.clone()] })
+        }
+    } else {
+        say(dir, "스킬을 찾는 중: $what")
+        found = from_skills(load_json("https://skills.sh/api/search", ["-G", "--data-urlencode", "q=$what", "-d", "limit=20"], "skills.sh") catch { Trouble { text } => return .Some(text) })
+    }
+    write_found(dir, found)?
+    .Some(if found.len() == 0 { "맞는 스킬이 없습니다. 다른 영어 낱말로 찾거나 다른 방법을 쓰세요." } else { "스킬 ${found.len()}개를 찾아 found.json에 두었습니다." })
+}
+
+/// The bot reads one list; what it gets comes from the other, which it cannot write.
+fn write_found(dir: str, found: [Server]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = ""
+    let items: Vec<str> = []
+    for s in found {
+        lines = "$lines${server_line(s)}\n"
+        items.push("{\"name\":${quote(s.name)},\"about\":${quote(cut_to(s.about, 300))},\"from\":${quote(if is_skill(s) { "github.com/${s.words[1]}" } else { s.words[s.words.len() - 1].clone() })}}")
+    }
+    std.sys.write_text("$dir/found", lines)?
+    std.sys.write_text("$dir/space/found.json", "[${std.text.join(items, ",\n")}]")?
+}
+
+// ---- drawing ----
+
+fn draw_wanted(b: Bot, s: Server, why: str, mut v: ui.View<Msg>, dark: bool, width: f32) {
+    let id = b.id
+    let room = width - CARD_IN * 2.0
+    let skill = is_skill(s)
+    section(mut v, dark, "wanted", if skill { "이 스킬을 가져올까요?" } else { "외부 프로그램을 써도 될까요?" }, if skill { "다른 사람이 쓴 일하는 방법입니다. 봇이 그대로 따르니 내용을 보고 정하세요." } else { "다른 사람이 만든 프로그램입니다." }, width) { mut v =>
+        para(mut v, dark, "wants", if skill {
+            "${s.name}: ${s.about}\n가져올 곳: github.com/${s.words[1]} (${s.words[2]})\n내용: ${s.words[s.words.len() - 1]}\n봇이 말한 이유: $why\n\nvault는 지금처럼 확인하신 것만 바뀝니다.${if b.ai == CODEX { " Codex 봇의 명령은 봇 폴더 밖의 파일도 읽을 수 있습니다." } else { "" }}"
+        } else {
+            "${s.name}: ${s.about}\n실행할 명령: ${std.text.join(s.words, " ")}\n봇이 말한 이유: $why\n\n이 봇의 폴더만 읽고 쓸 수 있게 가두지만 인터넷은 쓸 수 있어, 봇 폴더의 내용(vault 사본 포함)이 밖으로 나갈 수 있습니다."
+        }, room)
+        v.row("allow", ui.Box { gap: 8.0 }) { mut v =>
+            press(mut v, dark, "yes", "허락", .Allow { at: id, yes: true })
+            press(mut v, dark, "no", "거절", .Allow { at: id, yes: false })
+            if skill { press(mut v, dark, "look", "내용 보기", .ShowNewSkill(id)) }
+        }
+    }
+}
+
+/// What the user has allowed, to be taken back.
+fn draw_allowed(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
+    let id = b.id
+    let t = theme(dark)
+    let room = width - CARD_IN * 2.0
+    section(mut v, dark, "allowed", "가져온 스킬과 MCP", "대화에서 '이런 스킬 찾아줘'라고 하거나 GitHub 저장소 주소를 주면 봇이 찾아옵니다. 허락한 것만 여기에 들어옵니다.", width) { mut v =>
+        if b.allowed.len() == 0 { para(mut v, dark, "none", "아직 없습니다.", room) }
+        for i in 0..b.allowed.len() {
+            let s = b.allowed[i]
+            let skill = is_skill(s)
+            if i > 0 { hairline(mut v, dark, "line$i", room) }
+            v.row("one$i", ui.Box { w: .Fixed { pt: room }, gap: 10.0, align: .Center }) { mut v =>
+                v.col("what", ui.Box { gap: 3.0 }) { mut v =>
+                    let bold = ui.Font.sized(14.0, ui.FACE_MEDIUM)
+                    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+                    v.text("name", cut(mut v, s.name, bold, room - 90.0), v.style(ui.Style { color: .Some(t.text), font: bold }))
+                    v.text("from", cut(mut v, if skill { "스킬, github.com/${s.words[1]}" } else { "MCP, ${s.about}" }, small, room - 90.0), small_ink(mut v, t.muted))
+                }
+                press_drop(mut v, dark, "drop", "지우기", .TakeAway { at: id, name: s.name.clone(), skill })
+            }
+        }
+    }
+}

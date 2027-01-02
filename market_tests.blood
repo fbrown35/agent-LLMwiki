@@ -1,0 +1,63 @@
+namespace vault_viewer
+
+fn tree_of(files: [str]) -> str {
+    let items: Vec<str> = []
+    for f in files { items.push("{\"path\":${quote(f)},\"mode\":\"100644\",\"type\":\"blob\",\"size\":10}") }
+    items.push("{\"path\":\"s/a/link\",\"mode\":\"120000\",\"type\":\"blob\",\"size\":10}")
+    "{\"tree\":[${std.text.join(items, ",")}]}"
+}
+
+test "a repository is read from its name or address" {
+    for good in ["a/b", "https://github.com/a/b", "https://github.com/a/b.git", "github.com/a/b/tree/main/x"] { assert repo_of(good) is .Some(r) && r == "a/b" }
+    for bad in ["a", "", "../x", "a/..", "a/b c", "https://evil.com", "a/b?x=1", "-a/b"] { assert repo_of(bad) is .None }
+    assert in_address("가 a/b#.md") == "%EA%B0%80%20a/b%23.md"
+}
+
+test "only plain files of the one skill are taken" {
+    let tree = std.json.Value.parse(tree_of(["README.md", "s/a/SKILL.md", "s/a/x/y.py", "s/a/../../up", "s/a/.env", "s/ab/SKILL.md"]))?
+    let folders = skill_folders(tree)
+    assert folders == ["s/a", "s/ab"]
+    assert folder_of(folders, "a") is .Some(f) && f == "s/a"
+    assert folder_of(folders, "owner-ab") is .Some(g) && g == "s/ab"
+    assert folder_of(folders, "none") is .None
+    assert skill_files(tree, "s/a")? == ["SKILL.md", "x/y.py"]
+    let many: Vec<str> = []
+    for i in 0..FILES_MOST + 1 { many.push("s/a/$i.md") }
+    let big = false
+    let too_many = std.json.Value.parse(tree_of(many))?
+    let _: Vec<str> = skill_files(too_many, "s/a") catch { Trouble { .. } => { big = true; many } }
+    assert big
+}
+
+test "what a skill is for is read, also over several lines" {
+    assert purpose("---\nname: x\ndescription: >\n  one\n  two\nlicense: y\n---") == "one two"
+    assert purpose("---\ndescription: \"one: two\"\n---") == "one: two"
+}
+
+test "the catalogs give only names that can be asked for" {
+    let skills = from_skills(std.json.Value.parse("{\"skills\":[{\"source\":\"a/b\",\"skillId\":\"c\",\"installs\":7},{\"source\":\"a/b\",\"skillId\":\"../c\"},{\"source\":\"web.com\",\"skillId\":\"c\"}]}")?)
+    assert skills.len() == 1 && skills[0].name == "a/b/c" && is_skill(skills[0])
+    let npm = from_npm(std.json.Value.parse("{\"objects\":[{\"package\":{\"name\":\"@a/x-mcp\",\"version\":\"1.0.0\",\"date\":\"2025-07-01T12:27:04Z\"}},{\"package\":{\"name\":\"mcp;rm\",\"version\":\"1\"}},{\"package\":{\"name\":\"other\",\"version\":\"1\"}}]}")?)
+    assert npm.len() == 1 && npm[0].name == "a-x-mcp" && npm[0].about.contains("마지막 버전 2025-07-01)") && npm[0].words == ["npx", "-y", "@a/x-mcp@1.0.0"] && npm[0].web && !is_skill(npm[0])
+}
+
+test "a skill goes to the bot once allowed, over nobody else's, and can be taken away" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let dir = bot_dir(make_bot("")?)
+        let s = Server { name: "x", about: "일", web: true, words: [SKILL, "a/b", "s/x", "c", "파일 1개"] }
+        put("$dir/space/skills/x/SKILL.md", "내 것")?
+        put("$dir/new-skill/SKILL.md", "새것")?
+        assert add_skill(dir, s)? == "a-b-x"
+        assert std.sys.Fs.read_text("$dir/space/skills/x/SKILL.md")? == "내 것" && std.sys.Fs.read_text("$dir/space/skills/a-b-x/SKILL.md")? == "새것"
+        assert !std.sys.Fs.exists("$dir/new-skill")?
+        // What runs is another list.
+        assert allowed(dir).len() == 1 && !std.sys.Fs.exists("$dir/mcp")?
+        assert own_skills(dir) == ["x"]
+        // The bot's own is not taken away by a name that was never fetched.
+        take_away(dir, "x", true)?
+        assert std.sys.Fs.exists("$dir/space/skills/x")?
+        take_away(dir, "a-b-x", true)?
+        assert allowed(dir).len() == 0 && !std.sys.Fs.exists("$dir/space/skills/a-b-x")?
+    }
+}

@@ -119,6 +119,16 @@ fn is_plain(s: str) -> bool {
     !s.is_empty() && !s.starts_with("-")
 }
 
+/// `name` in the only letters that the AIs take in a server's name; empty when it is too long.
+fn server_name(name: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(name) {
+        let c = b.to_u32()
+        out.push(if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { std.text.from_utf8([b]) ?? "-" } else { "-" })
+    }
+    if out.len() > 50 { "" } else { out }
+}
+
 /// The servers in an answer of the official registry that this Mac can run as they are: a pinned
 /// npm or PyPI package that asks for no key and no options.
 pub fn from_registry(reply: std.json.Value) -> Vec<Server> {
@@ -139,14 +149,9 @@ pub fn from_registry(reply: std.json.Value) -> Vec<Server> {
                 "pypi" => ["uvx", "$id==$version"]
                 _ => continue
             }
-            // The AIs take only these letters in a server's name.
-            let name = ""
-            for b in std.bytes.of_str(field(v, "name")) {
-                let c = b.to_u32()
-                name.push(if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { std.text.from_utf8([b]) ?? "-" } else { "-" })
-            }
-            if name.is_empty() || name.len() > 50 || !(find_server(out, name) is .None) { continue }
-            out.push(Server { name: move name, about: field(v, "description"), web: true, words: move words })
+            let name = server_name(field(v, "name"))
+            if name.is_empty() || !(find_server(out, name) is .None) { continue }
+            out.push(Server { name, about: field(v, "description"), web: true, words: move words })
         }
     }
     out
@@ -174,9 +179,8 @@ pub fn skill_list(dir: str) -> str needs { std.sys.Fs } {
     let out = ""
     for e in std.sys.Fs.list(dir) catch { _ => return "" } {
         let text = std.sys.Fs.read_text("$dir/${e.name}/SKILL.md") catch { _ => continue }
-        for line in text.split("\n") {
-            if line.starts_with("description:") { out = "$out- ${e.name}: ${line.replace("description:", "").trim()}\n"; break }
-        }
+        let about = purpose(text)
+        if !about.is_empty() { out = "$out- ${e.name}: $about\n" }
     }
     out
 }
