@@ -72,7 +72,7 @@ test "the steps of an earlier request stay with it, and show when unfolded" {
         let sh = ui.FakeShell {}
         for _ in 0..2 {
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, |s: State, mut v: ui.View<Msg>| draw_bot_window(s, 1, mut v))
-            bot_step(mut s, .TuneBot(1))
+            bot_step(mut s, .TuneBot { at: 1, on: true })
         }
         bot_step(mut s, .ShowSteps { at: 1, i: 0 })
         assert s.bots[0].unfolded.len() == 0

@@ -119,7 +119,7 @@ pub fn attach(mut s: State, at: u64, files: [str]) {
 fn draw_page(mut v: ui.View<Msg>, dark: bool, key: str, label: str, p: Option<Page>, low: f32, width: f32, send: (move ui.EditorChange) -> Msg) {
     let t = theme(dark)
     let .Some(page) = p else { return }
-    let paper = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)), radius: 6.0, pad: ui.Insets.all(10.0) })
+    let paper = v.style(ui.Style { pad: ui.Insets.all(14.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR), ..card_style(dark) })
     // Grows with the text, but is never too small to aim at.
     let short = page.doc.line_count() < 4 && page.doc.len() < 200
     v.editor(key, label, page.doc, page.pane, ui.EditorSpec { w: .Fixed { pt: width }, h: if short { .Fixed { pt: low } } else { .Hug }, style: paper }, send)
@@ -160,7 +160,7 @@ fn draw_ask(s: State, mut v: ui.View<Msg>, b: Bot, width: f32) {
     let at = b.id
     let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
     let muted = v.style(ui.Style { color: .Some(t.muted), font: small })
-    let link = v.style(ui.Style { color: .Some(t.muted), font: small, radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) })
+    let link = v.style(ui.Style { color: .Some(t.muted), bg: .Some(t.bg), font: small, radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) })
     for i in 0..b.queue.len() {
         v.row("queued$i", ui.Box { gap: 4.0, align: .Center }) { mut v =>
             v.text("text", cut(mut v, "대기 ${i + 1}: ${b.queue[i].text}", small, width - 140.0), muted)
@@ -203,7 +203,7 @@ fn draw_ask(s: State, mut v: ui.View<Msg>, b: Bot, width: f32) {
     }
     v.row("go", ui.Box { min_h: 21.0, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
         if orders {
-            v.text("how", "말하고 잠시 멈추면 보냅니다. 중지, 취소, 자료 정리, 위키 점검은 바로 합니다.", muted)
+            v.text("how", "말하고 잠시 멈추면 보냅니다. 중지, 취소, 자료 정리, 위키 점검, 일정은 바로 합니다.", muted)
         } else if !b.room {
             v.text("ai", ai_name(b.ai), muted)
             if !b.root.is_empty() && !b.job.running {

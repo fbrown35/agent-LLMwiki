@@ -84,8 +84,37 @@ fn have_do(dir: str, to: u64, text: str, files: [str], hops: u64) -> str needs {
     if !job.problem.is_empty() { fail Trouble { text: job.problem } }
     let out = job.answer.clone()
     let made = (std.sys.Fs.read_text("$there/made") ?? "").trim().replace("\n", ", ")
-    if !made.is_empty() { out = "$out\n\n(만든 파일: $made. 이 봇의 창에서 열 수 있습니다.)" }
+    if !made.is_empty() { out = "$out\n\n($MADE$made$MADE_THERE" }
     for note in left_over(to, job) { out = "$out\n\n($note)" }
+    out
+}
+
+const MADE_THERE: str = ". 이 봇의 창에서 열 수 있습니다.)"
+
+/// As `take_made`, for what a bot said in a room, where notes may follow the files.
+fn take_theirs(text: str, outs: [str]) -> (str, Vec<str>) {
+    let kept: Vec<str> = []
+    let found: Vec<str> = []
+    for part in text.split("\n\n") {
+        if part.starts_with("($MADE") && part.ends_with(MADE_THERE) {
+            let (rest, files) = take_made(part[1..part.len() - MADE_THERE.len()].clone(), outs)
+            for f in files { found.push(f.clone()) }
+            if rest.is_empty() { continue }
+        }
+        kept.push(part.clone())
+    }
+    (std.text.join(kept, "\n\n"), found)
+}
+
+/// Which of `bots` said a line in `room`; `.None` when the name fits none or several.
+/// shortcut: goes by the name, so a renamed bot's old files stay plain text; note the id with the line when that matters
+fn speaker(text: str, room: Bot, bots: [Bot]) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..bots.len() {
+        if bots[i].room || bots[i].root != room.root || !text.starts_with("${bots[i].name}: ") { continue }
+        if !(out is .None) { return .None }
+        out = .Some(i)
+    }
     out
 }
 
@@ -116,10 +145,12 @@ fn tell(id: u64, to: str, message: str) -> str needs { std.sys.Env, std.sys.Fs, 
 
 const FROM_BOT: str = "[동료 봇의 부탁 ·"
 const FROM_ROOM: str = "[단체 대화 ·"
-const FROM_CLOCK: str = "[정해 둔 일 ·"
+const FROM_CLOCK: str = "[반복 작업 ·"
+/// As it was called up to 0.5.0; old talks still have it.
+const FROM_CLOCK_OLD: str = "[정해 둔 일 ·"
 
 /// Written by the app or another bot, though it stands where the user's words do.
-fn is_passed_on(text: str) -> bool { text.starts_with(FROM_BOT) || text.starts_with(FROM_ROOM) || text.starts_with(FROM_CLOCK) }
+fn is_passed_on(text: str) -> bool { text.starts_with(FROM_BOT) || text.starts_with(FROM_ROOM) || text.starts_with(FROM_CLOCK) || text.starts_with(FROM_CLOCK_OLD) }
 
 /// Stops a bot and whoever works for it at the moment.
 fn stop_bot(id: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -160,7 +191,7 @@ fn called(text: str, names: [str]) -> Vec<bool> {
 
 fn room_work(id: u64, dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble, std.sys.IoError, std.Malformed } {
     let all = mates(id)
-    if all.len() == 0 { fail Trouble { text: "이 폴더에 봇이 없습니다. AGENTS에서 봇을 먼저 만드세요." } }
+    if all.len() == 0 { fail Trouble { text: "이 폴더에 봇이 없습니다. 에이전트에서 봇을 먼저 만드세요." } }
     let names: Vec<str> = []
     for m in all { names.push(m.name.clone()) }
     let task = std.sys.Fs.read_text("$dir/task")?
@@ -211,7 +242,7 @@ fn room_work(id: u64, dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process
 /// `often`: 0 every hour, 1 every day, 2 on weekdays, 3 to 9 on one day of the week, from Monday.
 pub struct Routine { pub on: bool = true, pub often: u64 = 1, pub hour: u64 = 9, pub last: i64 = 0, pub task: str = "" }
 
-pub enum RoutineAct { Add, Often(u64), Hour(u64), Flip(u64), Drop(u64) }
+pub enum RoutineAct { Add, Pick(u64), Often { i: u64, often: u64 }, Hour { i: u64, hour: u64 }, Flip(u64), Drop(u64) }
 
 const DAY: i64 = 86_400
 
@@ -235,9 +266,9 @@ fn when(r: Routine) -> str {
     if r.often == 0 { "매시간" } else { "${if r.often > 2 { "매주 ${often_name(r.often)}요일" } else { often_name(r.often) }} ${r.hour}시" }
 }
 
-fn read_routines(dir: str) -> Vec<Routine> needs { std.sys.Fs } {
+fn read_routines(dir: str, name: str = "routines") -> Vec<Routine> needs { std.sys.Fs } {
     let out: Vec<Routine> = []
-    for line in (std.sys.Fs.read_text("$dir/routines") ?? "").split("\n") {
+    for line in (std.sys.Fs.read_text("$dir/$name") ?? "").split("\n") {
         let p = line.split("\t")
         if p.len() != 5 { continue }
         let v = std.json.Value.parse(p[4]) catch { _ => continue }
@@ -249,13 +280,59 @@ fn read_routines(dir: str) -> Vec<Routine> needs { std.sys.Fs } {
     out
 }
 
-fn write_routines(dir: str, all: [Routine]) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_routines(dir: str, all: [Routine], name: str = "routines") needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = ""
     for r in all { out = "$out${if r.on { "on" } else { "off" }}\t${r.often}\t${r.hour}\t${r.last}\t${quote(r.task)}\n" }
-    std.sys.Fs.write_atomic("$dir/routines", std.bytes.of_str(out))?
+    std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str(out))?
 }
 
 fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Where a bot's worker leaves tasks for the list. Only the app writes the list itself.
+const REPEAT: str = "repeat"
+
+/// What the brief says about tasks that come back.
+fn routines_part(all: [Routine]) -> str {
+    let list = ""
+    for r in all { list = "$list- ${when(r)}${if r.on { "" } else { " (꺼짐)" }}: ${first_line(r.task)}\n" }
+    "## 반복 작업\n\n앱이 때가 되면 당신에게 일을 다시 시킵니다. 지금 목록:\n\n${if list.is_empty() { "없음\n" } else { list }}\n- 사용자가 때마다 되풀이할 일을 부탁하거나 앞의 일을 반복 작업으로 만들라고 하면 `need.json`에 `{\"repeat\":\"할 일\",\"often\":\"매일\",\"hour\":9}`만 쓰고 답을 마칩니다. 앱이 목록에 넣고 다시 부릅니다. cron이나 예약 도구는 찾거나 권하지 않습니다.\n- `repeat`에는 대화를 보지 않아도 할 수 있게 할 일을 모두 적고, 때는 적지 않습니다. `often`은 매시간, 매일, 평일, 월, 화, 수, 목, 금, 토, 일 가운데 하나이고 `hour`는 0부터 23까지입니다. 사용자가 시각을 말하지 않았으면 9로 하고 그렇게 알립니다.\n- 사용자가 직접 부탁했을 때만 넣습니다. 이미 목록에 있으면 또 넣지 않습니다. 고치거나 지우는 것은 사용자가 대화창에 '일정'이라고 말해 나오는 목록에서 합니다.\n- 기억이나 스킬에 반복 실행을 할 수 없다고 적혀 있으면 낡은 내용이니 고칩니다.\n"
+}
+
+/// Leaves a task that the bot wants to come back for the app, and returns what to tell the bot;
+/// `.None` when `need` asks for something else.
+fn ask_repeat(dir: str, need: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let v = std.json.Value.parse(need) catch { _ => return .None }
+    let task = field(v, "repeat").trim().clone()
+    if task.is_empty() { return .None }
+    // Else a bot could set others, or itself, to work for good.
+    if is_passed_on(std.sys.Fs.read_text("$dir/task") ?? "") { return .Some("사용자가 이 창에서 직접 부탁한 일만 반복 작업으로 넣을 수 있어 넣지 않았습니다.") }
+    let often: Option<u64> = .None
+    for k in 0..10 { if field(v, "often") == often_name(k) { often = .Some(k) } }
+    let .Some(k) = often else { return .Some("often은 매시간, 매일, 평일, 월, 화, 수, 목, 금, 토, 일 가운데 하나여야 합니다. 넣지 않았습니다.") }
+    let hour = if v.get_view("hour") is .Some(h) { std.num.parse_u64(h.as_str() ?? "$h") ?? 24 } else { 9 }
+    if hour > 23 { return .Some("hour는 0부터 23까지의 정수여야 합니다. 넣지 않았습니다.") }
+    let all = read_routines(dir, REPEAT)
+    let r = Routine { often: k, hour, last: now_secs(), task }
+    let at = when(r)
+    all.push(move r)
+    write_routines(dir, all, REPEAT) catch { _ => return .Some("저장하지 못해 넣지 않았습니다.") }
+    .Some("반복 작업에 넣었습니다: $at. 사용자는 대화창에서 목록을 보고 때를 바꿀 수 있습니다.")
+}
+
+/// Takes what the worker left into the list, and shows the list.
+fn take_repeat(mut b: Bot) needs { std.sys.Env, std.sys.Fs } {
+    let dir = bot_dir(b.id)
+    let new = read_routines(dir, REPEAT)
+    if new.len() == 0 { return }
+    let all = b.routines.clone()
+    for r in new { all.push(r.clone()) }
+    write_routines(dir, all) catch { _ => { b.notice = "반복 작업을 저장할 수 없습니다."; return } }
+    std.sys.Fs.remove("$dir/$REPEAT") catch { _ => {} }
+    b.routines = all
+    b.timing = .Some(b.routines.len() - 1)
+    b.agenda = true
+    b.notice = "반복 작업에 넣었습니다: ${when(b.routines[b.routines.len() - 1])}."
+}
 
 /// Starts the first task of `b` whose time has come. One that came while the app was off runs once.
 fn run_due(mut b: Bot) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -266,7 +343,7 @@ fn run_due(mut b: Bot) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process,
         if !b.routines[i].on || !is_due(b.routines[i], b.routines[i].last + off, now + off) { continue }
         b.routines[i].last = now
         // Noted before it starts: better missed once than run without end.
-        write_routines(bot_dir(b.id), b.routines) catch { _ => { b.routines[i].on = false; b.notice = "정해 둔 일을 저장할 수 없어 멈췄습니다."; return true } }
+        write_routines(bot_dir(b.id), b.routines) catch { _ => { b.routines[i].on = false; b.notice = "반복 작업을 저장할 수 없어 멈췄습니다."; return true } }
         start_bot(b.id, "$FROM_CLOCK ${when(b.routines[i])}]\n${b.routines[i].task}", []) catch { Trouble { text } => b.notice = text }
         refresh_bot(mut b)
         return true
@@ -274,59 +351,184 @@ fn run_due(mut b: Bot) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     false
 }
 
+/// Whether `text` only asks for the list of tasks that come back; a longer request is for the bot.
+fn asks_routines(text: str) -> bool {
+    let words = text.clone()
+    for off in [" ", ".", ",", "?", "!", "/", "\n"] { words = words.replace(off, "") }
+    let more = true
+    while more {
+        more = false
+        for end in ["요", "줘", "주세", "해", "보여", "알려", "열어", "확인", "설정", "관리", "목록", "리스트", "좀", "을", "를"] { if words.ends_with(end) { words = words[0..words.len() - end.len()].clone(); more = true } }
+    }
+    for name in ["반복작업", "일정", "반복일정", "반복작업일정", "일정반복작업"] { if words == name { return true } }
+    false
+}
+
+fn eat(mut rest: str, word: str) -> bool {
+    if !rest.starts_with(word) { return false }
+    rest = rest[word.len()..rest.len()].clone()
+    true
+}
+
+/// The hour that `rest` begins with, which is taken off it; `.None` when it begins with none.
+fn eat_hour(mut rest: str) -> Option<u64> {
+    let part = ""
+    for word in ["오전", "오후", "새벽", "아침", "저녁", "낮", "밤"] { if part.is_empty() && eat(mut rest, word) { part = word.clone() } }
+    let _ = eat(mut rest, " ")
+    let hour: u64 = 0
+    let digits: u64 = 0
+    while digits < rest.len() && rest.byte(digits) >= '0' && rest.byte(digits) <= '9' { digits += 1 }
+    if digits > 0 {
+        hour = std.num.parse_u64(rest[0..digits]) ?? 99
+        rest = rest[digits..rest.len()].clone()
+    } else {
+        // The longer names first, as some begin others.
+        let names = ["열두", "열한", "열", "아홉", "여덟", "일곱", "여섯", "다섯", "네", "세", "두", "한"]
+        for i in 0..names.len() { if hour == 0 && eat(mut rest, names[i]) { hour = 12 - i } }
+        if hour == 0 { return .None }
+    }
+    let _ = eat(mut rest, " ")
+    if !eat(mut rest, "시") || hour > 24 { return .None }
+    if hour == 12 && (part == "오전" || part == "새벽" || part == "밤") { return .Some(0) }
+    if hour < 12 && (part == "오후" || part == "저녁" || (part == "낮" && hour < 7) || (part == "밤" && hour > 5)) { hour += 12 }
+    .Some(hour % 24)
+}
+
+/// The task in words such as "매일 9시에 뉴스 정리"; `.None` when they are an ordinary request.
+/// The time has to come first, so that a time within a request is left alone.
+fn spoken_routine(text: str) -> Option<Routine> fails { Trouble } {
+    let rest = text.trim().clone()
+    let often: u64 = 99
+    // "월요일 9시에" alone may be said of one Monday.
+    let sure = true
+    for once in ["하루에 한 번", "하루에 한번", "하루 한 번", "하루 한번"] {
+        if !eat(mut rest, once) { continue }
+        let _ = eat(mut rest, "씩")
+        // Without an hour it is nine, which the list lets one change.
+        if !rest.starts_with(" ") { return .None }
+        let after = rest.trim().clone()
+        rest = if eat_hour(mut after) is .None { "매일 9시에$rest" } else { "매일$rest" }
+        break
+    }
+    if eat(mut rest, "매시간") || eat(mut rest, "한 시간마다") || eat(mut rest, "1시간마다") { often = 0 } else if eat(mut rest, "매일") || eat(mut rest, "날마다") { often = 1 } else if eat(mut rest, "평일") { often = 2; sure = false } else {
+        sure = eat(mut rest, "매주 ")
+        for k in 3..10 { if often == 99 && eat(mut rest, "${often_name(k)}요일") { often = k } }
+        if often == 99 { return .None }
+    }
+    if eat(mut rest, "마다") { sure = true }
+    let hour: u64 = 9
+    if often > 0 {
+        let _ = eat(mut rest, "에")
+        if !eat(mut rest, " ") { return .None }
+        let .Some(h) = eat_hour(mut rest) else { return .None }
+        hour = h
+        let left = rest.trim()
+        let digits: u64 = 0
+        while digits < left.len() && left.byte(digits) >= '0' && left.byte(digits) <= '9' { digits += 1 }
+        // shortcut: whole hours only, give Routine minutes when someone needs them
+        if left.starts_with("반에 ") || left.starts_with("반 ") || (digits > 0 && left[digits..left.len()].trim().starts_with("분")) { fail Trouble { text: "반복 작업은 1시간 단위로만 정할 수 있습니다. 분을 빼고 다시 말해 주세요." } }
+        if eat(mut rest, "마다") { sure = true } else if eat(mut rest, "에는") || eat(mut rest, "에") { sure = sure || often == 2 }
+    }
+    let _ = eat(mut rest, ",")
+    if !sure || !(rest.is_empty() || rest.starts_with(" ")) { return .None }
+    let task = rest.trim().clone()
+    // "… 반복 작업으로 등록해줘" is said to the app, not to the bot.
+    for name in ["반복 작업", "반복작업", "일정"] {
+        let parts = task.split(name)
+        if parts.len() < 2 { continue }
+        let end = parts[parts.len() - 1].clone()
+        let said = end.replace(" ", "")
+        for how in ["등록해줘", "등록", "추가해줘", "추가", "넣어줘"] { if said == "으로$how" || said == "에$how" { task = task[0..task.len() - end.len() - name.len()].trim().clone(); break } }
+    }
+    if task.is_empty() { fail Trouble { text: "무엇을 반복할지도 함께 적어 주세요. 예: 매일 9시에 뉴스 정리" } }
+    .Some(Routine { often, hour, task })
+}
+
+/// Adds a task and shows its time, to be changed.
+fn add_routine(mut b: Bot, move r: Routine) needs { std.sys.Clock } {
+    r.last = now_secs()
+    b.routines.push(move r)
+    b.timing = .Some(b.routines.len() - 1)
+    b.grown = true
+}
+
 fn routine_step(mut b: Bot, act: RoutineAct) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match act {
-        .Often(k) => { b.often = k; return }
-        .Hour(h) => { b.hour = h; return }
+        .Pick(i) => { b.timing = if b.timing == .Some(i) { .None } else { .Some(i) }; b.grown = true; return }
+        .Often { i, often } => if i < b.routines.len() { b.routines[i].often = often; b.routines[i].last = now_secs() }
+        // With a new time it waits for the next one, also when today's is over.
+        .Hour { i, hour } => if i < b.routines.len() { b.routines[i].hour = hour; b.routines[i].last = now_secs() }
         .Add => {
             let task = page_text(b.ask).trim().clone()
             if task.is_empty() { b.notice = "반복할 일을 '대화'의 입력창에 적고 눌러 주세요."; return }
-            b.routines.push(Routine { often: b.often, hour: b.hour, last: now_secs(), task })
+            add_routine(mut b, Routine { task })
         }
         .Flip(i) => if i < b.routines.len() {
             b.routines[i].on = !b.routines[i].on
             // Turned on again, it waits for its next time.
             b.routines[i].last = now_secs()
         }
-        .Drop(i) => if i < b.routines.len() { let _ = b.routines.remove(i) catch { _ => return } }
+        .Drop(i) => if i < b.routines.len() { let _ = b.routines.remove(i) catch { _ => return }; b.timing = .None }
     }
-    write_routines(bot_dir(b.id), b.routines) catch { _ => b.notice = "정해 둔 일을 저장할 수 없습니다." }
+    write_routines(bot_dir(b.id), b.routines) catch { _ => b.notice = "반복 작업을 저장할 수 없습니다." }
 }
 
 // ---- drawing ----
 
+/// The tasks that come back. A press on one shows its time, to be changed.
 fn draw_routines(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
     let t = theme(dark)
     let id = b.id
-    heading(mut v, dark, "h-routines", "정해 둔 일", width)
-    for i in 0..b.routines.len() {
-        let r = b.routines[i]
-        para(mut v, dark, "routine$i", "${when(r)}${if r.on { "" } else { " (꺼짐)" }}: ${r.task}", width)
-        v.row("routine-do$i", ui.Box { gap: 8.0 }) { mut v =>
-            press(mut v, dark, "flip", if r.on { "끄기" } else { "켜기" }, .BotRoutine { at: id, act: .Flip(i) })
-            press(mut v, dark, "drop", "지우기", .BotRoutine { at: id, act: .Drop(i) })
+    let room = width - CARD_IN * 2.0
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    section(mut v, dark, "routines", "반복 작업", "앱이 켜져 있을 때 시작하고, 꺼져 있는 동안 지나간 일은 다음에 켤 때 한 번 합니다. 할 때마다 AI 사용량이 듭니다.", width) { mut v =>
+        if b.routines.len() == 0 { para(mut v, dark, "none", "아직 없습니다. 대화창에 '매일 9시에 뉴스 정리'처럼 말해 보세요.", room) }
+        for i in 0..b.routines.len() {
+            let r = b.routines[i]
+            let open = b.timing == .Some(i)
+            let line = v.style(ui.Style { color: .Some(if r.on { t.text } else { t.muted }), font, radius: 8.0, pad: ui.Insets.xy(8.0, 7.0), bg: if open { .Some(ui.Color.over_srgb(card(dark), t.accent, 0.12)) } else { .Some(card(dark)) }, hover_bg: .Some(ui.Color.over_srgb(card(dark), t.accent, 0.16)) })
+            v.row("row$i", ui.Box { w: .Fixed { pt: room }, gap: 10.0, align: .Center }) { mut v =>
+                v.button_box("routine", cut(mut v, "${if open { "▾" } else { "▸" }}  ${when(r)}   ${r.task}", font, room - 64.0), .Fixed { pt: room - 46.0 }, .Hug, line, .BotRoutine { at: id, act: .Pick(i) })
+                flip(mut v, dark, "flip", "${when(r)} ${first_line(r.task)} 켜기", r.on, .BotRoutine { at: id, act: .Flip(i) })
+            }
+            if open {
+                v.col("timing$i", ui.Box { gap: 12.0, pad: ui.Insets { left: STEPS_IN, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+                    para(mut v, dark, "task", r.task, room - STEPS_IN)
+                    choices(mut v, dark, "often", room - STEPS_IN, 400.0) { mut v =>
+                        for k in 0..10 { choice(mut v, dark, "often$k", often_name(k), k == r.often, .BotRoutine { at: id, act: .Often { i, often: k } }) }
+                    }
+                    v.row("do", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        if r.often > 0 {
+                            press(mut v, dark, "earlier", "−", .BotRoutine { at: id, act: .Hour { i, hour: (r.hour + 23) % 24 } })
+                            v.text_box("hour", "${r.hour}시", .Fixed { pt: 34.0 }, .Hug, v.style(ui.Style { color: .Some(t.text), font: ui.Font { align: .Center, ..ui.Font.sized(14.0, ui.FACE_SEMIBOLD) } }))
+                            press(mut v, dark, "later", "+", .BotRoutine { at: id, act: .Hour { i, hour: (r.hour + 1) % 24 } })
+                        }
+                        press_drop(mut v, dark, "drop", "지우기", .BotRoutine { at: id, act: .Drop(i) })
+                    }
+                }
+            }
+            hairline(mut v, dark, "line$i", room)
         }
-    }
-    para(mut v, dark, "routines-about", "'대화'의 입력창에 할 일을 적어 두고, 여기서 때를 고른 뒤 누르세요. 앱이 켜져 있을 때 시작하고, 꺼져 있는 동안 지나간 일은 다음에 켤 때 한 번 합니다. 할 때마다 AI 사용량이 듭니다.", width)
-    let item = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), bg: .Some(t.surface) }
-    let on = v.style(item.with_bg(ui.Color.over_srgb(t.surface, t.accent, 0.35)))
-    let off = v.style(item)
-    v.row("often", ui.Box { gap: 4.0 }) { mut v =>
-        for k in 0..10 { v.button_styled("often$k", often_name(k), if k == b.often { on } else { off }, .BotRoutine { at: id, act: .Often(k) }) }
-    }
-    v.row("routine-add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        if b.often > 0 {
-            press(mut v, dark, "earlier", "−", .BotRoutine { at: id, act: .Hour((b.hour + 23) % 24) })
-            v.label("${b.hour}시")
-            press(mut v, dark, "later", "+", .BotRoutine { at: id, act: .Hour((b.hour + 1) % 24) })
+        if b.tuning {
+            if b.routines.len() > 0 { v.text("how", "새로 넣으려면 대화창에 '매일 9시에 뉴스 정리'처럼 말하세요.", small_ink(mut v, t.muted)) }
+            return
         }
-        press(mut v, dark, "add", "반복하기", .BotRoutine { at: id, act: .Add })
+        v.row("new", ui.Box { gap: 8.0 }) { mut v =>
+            press(mut v, dark, "add", "입력창의 일을 추가", .BotRoutine { at: id, act: .Add })
+            press(mut v, dark, "off", "목록 닫기", .HideRoutines(id))
+        }
     }
 }
 
 fn draw_memory(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
-    heading(mut v, dark, "h-memory", "기억", width)
-    para(mut v, dark, "memory", if b.memory.is_empty() { "아직 없습니다. 일하면서 알게 된 취향과 요령을 봇이 스스로 적습니다." } else { b.memory }, width)
-    if b.skills.len() > 0 { para(mut v, dark, "own-skills", "스스로 만든 스킬: ${std.text.join(b.skills, ", ")}", width) }
-    if !b.memory.is_empty() || b.skills.len() > 0 { press(mut v, dark, "memory-file", "기억과 스킬 파일 보기", .ShowMemory(b.id)) }
+    let room = width - CARD_IN * 2.0
+    section(mut v, dark, "memory", "기억", "일하면서 알게 된 취향과 요령을 봇이 스스로 적습니다.", width) { mut v =>
+        // The section has that name already.
+        para(mut v, dark, "text", if b.memory.is_empty() { "아직 없습니다." } else if b.memory.starts_with("# 기억\n") { b.memory[9..b.memory.len()].clone() } else { b.memory }, room)
+        if b.skills.len() > 0 {
+            hairline(mut v, dark, "line", room)
+            para(mut v, dark, "own-skills", "스스로 만든 스킬: ${std.text.join(b.skills, ", ")}", room)
+        }
+        if !b.memory.is_empty() || b.skills.len() > 0 { press(mut v, dark, "memory-file", "기억과 스킬 파일 보기", .ShowMemory(b.id)) }
+    }
 }

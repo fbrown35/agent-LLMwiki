@@ -1,0 +1,166 @@
+/// The look all screens share: colors, sections, and the three ranks of buttons. Pages that set
+/// something up lie on a tinted ground with a white card for each section; what is read, a note or
+/// a talk, stays on plain white.
+namespace vault_viewer
+
+fn theme(dark: bool) -> ui.Theme {
+    if dark {
+        return ui.Theme {
+            bg: ui.Color.from_rgb(0x1a191fu32, 1.0), surface: ui.Color.from_rgb(0x222129u32, 1.0), border: ui.Color.from_rgb(0x37353fu32, 1.0)
+            text: ui.Color.from_rgb(0xf1f0f5u32, 1.0), muted: ui.Color.from_rgb(0xa9a6b5u32, 1.0), subtle: ui.Color.from_rgb(0x7d7a89u32, 1.0)
+            accent: ui.Color.from_rgb(0xa08df7u32, 1.0)
+        }
+    }
+    ui.Theme {
+        bg: ui.Color.from_rgb(0xffffffu32, 1.0), surface: ui.Color.from_rgb(0xf5f4f9u32, 1.0), border: ui.Color.from_rgb(0xe1dee9u32, 1.0)
+        text: ui.Color.from_rgb(0x1e1b26u32, 1.0), muted: ui.Color.from_rgb(0x625e70u32, 1.0), subtle: ui.Color.from_rgb(0x8a8698u32, 1.0)
+        accent: ui.Color.from_rgb(0x6950d7u32, 1.0)
+    }
+}
+
+/// What the cards lie on.
+fn ground(dark: bool) -> ui.Color { ui.Color.from_rgb(if dark { 0x121116u32 } else { 0xf5f4f9u32 }, 1.0) }
+fn card(dark: bool) -> ui.Color { ui.Color.from_rgb(if dark { 0x1f1e25u32 } else { 0xffffffu32 }, 1.0) }
+fn side_bg(dark: bool) -> ui.Color { ui.Color.from_rgb(if dark { 0x1e1d24u32 } else { 0xefedf5u32 }, 1.0) }
+
+/// The color of something at work.
+fn busy_ink(dark: bool) -> ui.Color { ui.Color.from_rgb(if dark { 0x6ed78cu32 } else { 0x147d41u32 }, 1.0) }
+fn bad_ink(dark: bool) -> ui.Color { ui.Color.from_rgb(if dark { 0xf28b8bu32 } else { 0xb92c2cu32 }, 1.0) }
+
+const CARD_IN: f32 = 16.0
+
+fn small_ink(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId { v.style(ui.Style { color: .Some(color), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }) }
+
+fn card_style(dark: bool) -> ui.Style {
+    ui.Style { bg: .Some(card(dark)), radius: 12.0, border_w: 1.0, border: .Some(theme(dark).border) }
+}
+
+/// A part of a page: its name, what it is for, and a card. What is in the card has `width - CARD_IN * 2`.
+fn section(mut v: ui.View<Msg>, dark: bool, key: str, title: str, about: str, width: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 10.0 }) { mut v =>
+        section_name(mut v, dark, title, about, width)
+        v.col("card", ui.Box { w: .Fixed { pt: width }, gap: 12.0, pad: ui.Insets.all(CARD_IN), style: v.style(card_style(dark)) }, body)
+    }
+}
+
+fn section_name(mut v: ui.View<Msg>, dark: bool, title: str, about: str, width: f32) {
+    let t = theme(dark)
+    v.col("name", ui.Box { w: .Fixed { pt: width }, gap: 4.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+        v.text("title", title, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+        v.describe_heading()
+        if !about.is_empty() { v.text_box("about", about, .Fixed { pt: width - 4.0 }, .Hug, small_ink(mut v, t.muted)) }
+    }
+}
+
+fn page_title(mut v: ui.View<Msg>, dark: bool, title: str) {
+    v.text("page", title, v.style(ui.Style { color: .Some(theme(dark).text), font: ui.Font.sized(24.0, ui.FACE_BOLD) }))
+    v.describe_heading()
+}
+
+/// A field with its name over it.
+fn named_field(mut v: ui.View<Msg>, dark: bool, key: str, name: str, label: str, text: str, width: f32, send: |move str| -> Msg) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.text("name", name, small_ink(mut v, theme(dark).muted))
+        v.field("field", label, text, box_field(mut v, dark, width), send)
+    }
+}
+
+/// A hairline between the rows of a card.
+fn hairline(mut v: ui.View<Msg>, dark: bool, key: str, width: f32) {
+    v.rect(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(theme(dark).border) }) })
+}
+
+/// Something the app has to say, or that went wrong.
+fn notice_box(mut v: ui.View<Msg>, dark: bool, key: str, text: str, width: f32, bad: bool) {
+    let ink = if bad { bad_ink(dark) } else { theme(dark).accent }
+    v.col(key, ui.Box { w: .Fixed { pt: width }, pad: ui.Insets.xy(12.0, 9.0), style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(card(dark), ink, 0.1)), radius: 10.0 }) }) { mut v => para(mut v, dark, "text", text, width - 24.0) }
+}
+
+fn press_style(dark: bool) -> ui.Style { ui.Style { radius: 8.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) } }
+
+/// An ordinary button.
+fn press(mut v: ui.View<Msg>, dark: bool, key: str, label: str, move msg: Msg) {
+    let t = theme(dark)
+    v.button_styled(key, label, v.style(ui.Style { color: .Some(t.text), bg: .Some(card(dark)), border_w: 1.0, border: .Some(t.border), hover_bg: .Some(ui.Color.over_srgb(card(dark), t.text, 0.06)), pressed_bg: .Some(ui.Color.over_srgb(card(dark), t.text, 0.12)), ..press_style(dark) }), move msg)
+}
+
+/// The one thing a section is there for.
+fn press_main(mut v: ui.View<Msg>, dark: bool, key: str, label: str, move msg: Msg) {
+    let t = theme(dark)
+    v.button_styled(key, label, v.style(ui.Style { color: .Some(if dark { ground(true) } else { card(false) }), bg: .Some(t.accent), hover_bg: .Some(ui.Color.over_srgb(t.accent, t.text, 0.14)), pressed_bg: .Some(ui.Color.over_srgb(t.accent, t.text, 0.26)), ..press_style(dark) }), move msg)
+}
+
+/// A button that takes something away.
+fn press_drop(mut v: ui.View<Msg>, dark: bool, key: str, label: str, move msg: Msg) {
+    let ink = bad_ink(dark)
+    v.button_styled(key, label, v.style(ui.Style { color: .Some(ink), bg: .Some(card(dark)), hover_bg: .Some(ui.Color.over_srgb(card(dark), ink, 0.1)), pressed_bg: .Some(ui.Color.over_srgb(card(dark), ink, 0.18)), ..press_style(dark) }), move msg)
+}
+
+fn trough(dark: bool) -> ui.Color { ui.Color.over_srgb(card(dark), theme(dark).text, 0.07) }
+
+/// Holds the `choice`s of which one is on.
+fn choice_box(mut v: ui.View<Msg>, dark: bool) -> ui.Box {
+    ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets.all(3.0), align: .Center, style: v.style(ui.Style { bg: .Some(trough(dark)), radius: 9.0 }) }
+}
+
+/// The `choice`s side by side, or one under the other where there is less room than they `need`.
+fn choices(mut v: ui.View<Msg>, dark: bool, key: str, room: f32, need: f32, body: |mut ui.View<Msg>| -> ()) {
+    let box = choice_box(mut v, dark)
+    if room < need { v.col(key, ui.Box { align: .Start, ..box }, body) } else { v.row(key, box, body) }
+}
+
+fn choice(mut v: ui.View<Msg>, dark: bool, key: str, label: str, on: bool, move msg: Msg) {
+    let t = theme(dark)
+    // A button without a color of its own gets the kit's.
+    let plain = ui.Style { color: .Some(t.muted), bg: .Some(trough(dark)), radius: 7.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) }
+    let lit = if dark { ui.Color.over_srgb(card(true), t.text, 0.18) } else { card(false) }
+    let style = if on { ui.Style { color: .Some(if dark { t.text } else { t.accent }), bg: .Some(lit), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.14, ..plain } } else { ui.Style { hover_color: .Some(t.text), ..plain } }
+    v.button_styled(key, label, v.style(style), move msg)
+    v.describe_radio(on)
+}
+
+/// An on and off switch.
+fn flip(mut v: ui.View<Msg>, dark: bool, key: str, label: str, on: bool, move msg: Msg) {
+    let t = theme(dark)
+    let bg = if on { t.accent } else { ui.Color.over_srgb(card(dark), t.text, 0.28) }
+    v.stack(key, ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { radius: 11.0, pad: ui.Insets.zero(), bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, t.text, 0.1)) }), move msg)
+        v.describe_label(label)
+        v.describe_switch(on)
+        v.col("over", ui.Box { h: .Fill, pad: ui.Insets { left: if on { 17.0 } else { 3.0 }, top: 3.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), radius: 8.0 }) })
+        }
+    }
+}
+
+/// A screen of the main window, in the list at its side.
+fn nav(mut v: ui.View<Msg>, dark: bool, key: str, symbol: str, label: str, on: bool, move msg: Msg) {
+    let t = theme(dark)
+    let ink = if on { t.accent } else { t.muted }
+    let item = ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 7.0), hover_bg: .Some(ui.Color.over_srgb(side_bg(dark), t.text, 0.07)) }
+    let style = if on { item.with_bg(if dark { ui.Color.over_srgb(side_bg(true), t.text, 0.12) } else { card(false) }) } else { item }
+    v.row(key, ui.Box { gap: 9.0, align: .Center, style: v.style(style) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.row("in", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+            v.decorative()
+            v.icon_styled("icon", symbol, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color { color: ink } }, ui.StyleId.none())
+            v.text("label", label, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }) }))
+        }
+    }
+}
+
+fn box_field(mut v: ui.View<Msg>, dark: bool, width: f32) -> ui.FieldSpec {
+    let t = theme(dark)
+    ui.FieldSpec { w: .Fixed { pt: width }, style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 7.0), bg: .Some(ground(dark)), border_w: 1.0, border: .Some(t.border) }) }
+}
+
+fn para(mut v: ui.View<Msg>, dark: bool, key: str, text: str, width: f32) {
+    draw_segs(mut v, dark, key, [Seg { text: text.trim().clone() }], 14.0, false, width)
+}
+
+/// A page of sections.
+fn page_box(mut v: ui.View<Msg>, dark: bool) -> ui.Box {
+    ui.Box { h: .Fill, gap: 28.0, pad: ui.Insets { left: PAD, top: PAD, right: PAD, bottom: PAD * 1.5 }, style: v.style(ui.Style { bg: .Some(ground(dark)) }) }
+}

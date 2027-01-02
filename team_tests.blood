@@ -84,9 +84,94 @@ test "routines are kept, and both kinds of window draw" {
             let w = ui.Scene.open<Msg>(1024, 700.0, 2400.0)
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, |s: State, mut v: ui.View<Msg>| draw_bot_window(s, id, mut v))
         }
+        // Asked for in the talk, the list shows there and nothing goes to the AI.
+        s.bots[0].ask = new_page(mut s.pages, "일정 보여줘", 1)
+        bot_step(mut s, .SendBot(1))
+        assert s.bots[0].agenda && !s.bots[0].job.running && s.bots[0].chat.is_empty() && page_text(s.bots[0].ask).is_empty()
+        bot_step(mut s, .BotRoutine { at: 1, act: .Pick(0) })
+        bot_step(mut s, .BotRoutine { at: 1, act: .Often { i: 0, often: 2 } })
+        bot_step(mut s, .BotRoutine { at: 1, act: .Hour { i: 0, hour: 18 } })
+        assert s.bots[0].timing == .Some(0) && when(read_routines(bot_dir(1))[0]) == "평일 18시"
+        s.bots[0].ask = new_page(mut s.pages, "뉴스 정리", 1)
+        bot_step(mut s, .BotRoutine { at: 1, act: .Add })
+        assert read_routines(bot_dir(1)).len() == 2 && s.bots[0].timing == .Some(1) && page_text(s.bots[0].ask).is_empty()
+        let listed = ui.Scene.open<Msg>(1024, 700.0, 2400.0)
+        let _ = listed.step_with(s, mut sh, ui.OutlineText {}, |s: State, mut v: ui.View<Msg>| draw_bot_window(s, 1, mut v))
+        s.bots[0].ask = new_page(mut s.pages, "매일 9시 30분에 뉴스 정리", 1)
+        bot_step(mut s, .SendBot(1))
+        assert s.bots[0].routines.len() == 2 && s.bots[0].notice.contains("1시간") && !page_text(s.bots[0].ask).is_empty()
+        s.bots[0].ask = new_page(mut s.pages, "매주 금요일 오후 6시에 주간 보고", 1)
+        bot_step(mut s, .SendBot(1))
+        let three = read_routines(bot_dir(1))
+        assert three.len() == 3 && when(three[2]) == "매주 금요일 18시" && three[2].task == "주간 보고" && three[2].last == now_secs()
+        assert s.bots[0].agenda && s.bots[0].timing == .Some(2) && s.bots[0].chat.is_empty() && !s.bots[0].job.running
+        bot_step(mut s, .BotRoutine { at: 1, act: .Drop(2) })
+        bot_step(mut s, .BotRoutine { at: 1, act: .Drop(1) })
         bot_step(mut s, .BotRoutine { at: 1, act: .Drop(0) })
         assert read_routines(bot_dir(1)).len() == 0
         bot_step(mut s, .NewRoom)
         assert is_room(3) && s.bots.len() == 3 && s.bots[2].room
+    }
+}
+
+test "a file made by a bot in a room is found by who said it" {
+    let outs = ["표.xlsx", "old.md"]
+    let (said, files) = take_theirs("비서: 됐습니다.\n\n(만든 파일: 표.xlsx, old.md$MADE_THERE\n\n(남은 일)", outs)
+    assert said == "비서: 됐습니다.\n\n(남은 일)" && files.len() == 2
+    let (kept, some) = take_theirs("비서: 됐습니다.\n\n(만든 파일: 없음.md, old.md$MADE_THERE", outs)
+    assert kept.contains("없음.md") && some.len() == 1
+    let room = Bot { id: 1, name: "단체 대화", root: "/v", room: true }
+    let bots = [Bot { id: 2, name: "비서", root: "/v" }, Bot { id: 3, name: "비서", root: "/other" }, Bot { id: 4, name: "검사", root: "/v" }, Bot { id: 5, name: "검사", root: "/v" }]
+    assert speaker("비서: 네", room, bots) is .Some(0)
+    assert speaker("검사: 네", room, bots) is .None
+    assert speaker("누구: 네", room, bots) is .None
+}
+
+test "only a bare request for the list of routines is taken as one" {
+    for yes in ["반복 작업", "일정", "반복 작업/일정", "일정 보여줘", "반복 작업 목록 보여 주세요.", "일정 알려줘요", "반복 작업 설정해줘", "일정을 좀 보여줘", "일정 목록을 보여줘"] { assert asks_routines(yes) }
+    for no in ["", "회의 일정 정리해줘", "일정표를 만들어줘", "반복 작업을 줄이는 방법", "해줘"] { assert !asks_routines(no) }
+    assert is_passed_on("[정해 둔 일 · 매일 9시]\n뉴스") && is_passed_on("$FROM_CLOCK 매일 9시]\n뉴스")
+}
+
+test "a time said first makes a request one that comes back" {
+    for one in [
+        ("매일 9시에 뉴스 정리", "매일 9시", "뉴스 정리"), ("매일 아침 아홉 시에 뉴스 정리해줘", "매일 9시", "뉴스 정리해줘"), ("매일 9시 에너지 뉴스", "매일 9시", "에너지 뉴스")
+        ("평일 오후 6시에 회의록 정리", "평일 18시", "회의록 정리"), ("월요일마다 오전 10시에 보고서", "매주 월요일 10시", "보고서"), ("매주 일요일 밤 12시에 백업 점검", "매주 일요일 0시", "백업 점검")
+        ("하루에 한번 새로 포함된 내용을 워드 문서로 작성해줘.", "매일 9시", "새로 포함된 내용을 워드 문서로 작성해줘."), ("하루에 한 번씩 오후 3시에 백업 점검", "매일 15시", "백업 점검")
+        ("매시간 새 글 확인", "매시간", "새 글 확인"), ("매일 저녁 열한 시에 일기 쓰기", "매일 23시", "일기 쓰기"), ("매일 9시에 뉴스 정리 반복 작업으로 등록해줘", "매일 9시", "뉴스 정리")
+    ] {
+        let (said, at, task) = one
+        let .Some(r) = spoken_routine(said)? else { assert false; continue }
+        assert when(r) == at && r.task == task
+    }
+    for no in ["뉴스 정리", "매일경제 기사 정리", "매일 쓰는 말 정리", "매일 9시간 공부 계획", "월요일 9시에 할 발표 준비", "평일 9시 회의 내용 정리", "매시간표 만들기", "매일 25시에 보기", "9시에 뉴스 정리", ""] { assert spoken_routine(no)? is .None }
+    for bad in ["매일 9시 반에 뉴스 정리", "매일 9시 30분에 뉴스", "매일 9시에"] { assert (try spoken_routine(bad)) is .Err(_) }
+}
+
+test "a bot can put a task on the list, only when the user asked it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let _ = make_bot("/v")?
+        let dir = bot_dir(1)
+        std.sys.write_text("$dir/task", "위 내용을 반복 작업으로 만들어줘.")?
+        assert ask_repeat(dir, "{\"use\":\"x\"}") is .None
+        for bad in ["{\"repeat\":\"가\",\"often\":\"가끔\"}", "{\"repeat\":\"가\",\"often\":\"매일\",\"hour\":24}", "{\"repeat\":\"가\",\"often\":\"매일\",\"hour\":-1}", "{\"repeat\":\"가\",\"often\":\"매일\",\"hour\":9.5}"] {
+            assert (ask_repeat(dir, bad) ?? "").contains("넣지 않았습니다")
+        }
+        let b = load_bot(1)
+        assert b.routines.len() == 0
+        assert (ask_repeat(dir, "{\"repeat\":\"새 소식을 워드로\",\"often\":\"평일\",\"hour\":8}") ?? "").contains("평일 8시")
+        assert (ask_repeat(dir, "{\"repeat\":\"둘째\",\"often\":\"매일\"}") ?? "").contains("매일 9시")
+        // The app notices, takes them once, and shows them.
+        assert stamp(dir) != b.seen
+        refresh_bot(mut b)
+        refresh_bot(mut b)
+        let kept = read_routines(dir)
+        assert kept.len() == 2 && kept[0].task == "새 소식을 워드로" && b.agenda && b.timing == .Some(1)
+        assert routines_part(kept).contains("- 평일 8시: 새 소식을 워드로")
+        std.sys.write_text("$dir/task", "$FROM_CLOCK 매일 9시]\n뉴스")?
+        assert (ask_repeat(dir, "{\"repeat\":\"또\",\"often\":\"매일\"}") ?? "").contains("넣지 않았습니다")
+        refresh_bot(mut b)
+        assert b.routines.len() == 2
     }
 }

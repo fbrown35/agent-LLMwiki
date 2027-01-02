@@ -1,4 +1,4 @@
-/// The bots on the screen: the list in the AGENTS screen, and a window for each.
+/// The bots on the screen: the list in the agents screen, and a window for each.
 namespace vault_viewer
 
 pub struct Bot {
@@ -47,9 +47,9 @@ pub struct Bot {
     /// The files it has made, as paths in its `out` folder.
     pub outs: Vec<str> = []
     pub routines: Vec<Routine> = []
-    /// What is picked for the next routine.
-    pub often: u64 = 1
-    pub hour: u64 = 9
+    /// The routine whose time shows, and whether the list of them shows in the conversation.
+    pub timing: Option<u64> = .None
+    pub agenda: bool = false
     pub shown: u64 = 0
     pub notice: str = ""
     /// The settings show in place of the conversation.
@@ -227,6 +227,7 @@ fn refresh_bot(mut b: Bot) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     b.wants = if b.job.running { .None } else { wanted(b.id) }
     b.next = std.sys.Fs.read_text("$dir/next") ?? ""
     b.link = read_link(dir)
+    take_repeat(mut b)
     b.memory = (std.sys.Fs.read_text("$dir/space/memory.md") ?? "").trim().clone()
     b.skills = own_skills(dir)
     b.outs = []
@@ -239,7 +240,7 @@ fn refresh_bot(mut b: Bot) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
 fn stamp(dir: str) -> str needs { std.sys.Fs } {
     let out = ""
-    for name in ["task", "log", "done", "wants", "chat", "telegram", "space/memory.md"] {
+    for name in ["task", "log", "done", "wants", "chat", "telegram", "space/memory.md", REPEAT] {
         let s = std.sys.Fs.stat("$dir/$name") catch { _ => { out = "$out-"; continue } }
         out = "$out ${s.len} ${s.modified.ns}"
     }
@@ -282,8 +283,8 @@ pub fn bot_step(mut s: State, msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys
             s.bots.push(move b)
             return
         }
-        .OpenBot(at) | .CloseBot(at) | .DeleteBot(at) | .SendBot(at) | .StopBot(at) | .BotAccept(at) | .BotDiscard(at) | .LinkBot(at) | .CutBot(at) | .PickIcon(at) | .TuneBot(at) | .ClearAsk(at) | .TakeGhost(at) => at
-        .BotName { at, .. } | .BotAi { at, .. } | .BotAbout { at, .. } | .BotIcon { at, .. } | .BotPicture { at, .. } | .BotCrop { at, .. } | .BotShown { at, .. } | .Allow { at, .. } | .GiveBot { at, .. } | .BotRoutine { at, .. } | .ShowSteps { at, .. } | .SendQueued { at, .. } | .DropQueued { at, .. } => at
+        .OpenBot(at) | .CloseBot(at) | .DeleteBot(at) | .SendBot(at) | .StopBot(at) | .BotAccept(at) | .BotDiscard(at) | .LinkBot(at) | .CutBot(at) | .PickIcon(at)  | .ClearAsk(at) | .TakeGhost(at) | .HideRoutines(at) => at
+        .BotName { at, .. } | .TuneBot { at, .. } | .BotAi { at, .. } | .BotAbout { at, .. } | .BotIcon { at, .. } | .BotPicture { at, .. } | .BotCrop { at, .. } | .BotShown { at, .. } | .Allow { at, .. } | .GiveBot { at, .. } | .BotRoutine { at, .. } | .ShowSteps { at, .. } | .SendQueued { at, .. } | .DropQueued { at, .. } => at
         _ => return
     }
     if s.voice is .Some(voice) && voice.at == at && (msg is .SendBot(_) || msg is .CloseBot(_) || msg is .DeleteBot(_)) { hush(mut s) }
@@ -321,7 +322,7 @@ fn act(mut b: Bot, mut pages: u64, msg: Msg) needs { std.sys.Env, std.sys.Fs, st
             std.sys.write_text("$dir/about", page_text(b.about)) catch { _ => b.notice = "역할을 저장할 수 없습니다." }
         }
         .PickIcon(_) => { b.picking = !(b.picking && b.tuning); b.tuning = true; b.crop = Crop {} }
-        .TuneBot(_) => { b.tuning = !b.tuning; b.picking = false; b.crop = Crop {}; b.grown = true; b.bottom = 0.0 }
+        .TuneBot { on, .. } => if b.tuning != on { b.tuning = on; b.picking = false; b.crop = Crop {}; b.grown = true; b.bottom = 0.0 }
         .ShowSteps { i, .. } => if b.unfolded.remove(i) is .None { b.unfolded.insert(i, std.sys.Fs.read_text("$dir/steps/$i") ?? "") }
         .BotIcon { icon, .. } => {
             b.icon = icon.clone()
@@ -356,6 +357,21 @@ fn act(mut b: Bot, mut pages: u64, msg: Msg) needs { std.sys.Env, std.sys.Fs, st
         .SendBot(_) => {
             let text = page_text(b.ask).trim().clone()
             if text.is_empty() && b.files.len() == 0 { b.notice = "할 일을 적어 주세요."; return }
+            let new: Option<Routine> = if b.files.len() > 0 { .None } else { spoken_routine(text) catch { Trouble { text: why } => { b.notice = why; return } } }
+            b.agenda = !(new is .None) || (b.files.len() == 0 && asks_routines(text))
+            if b.agenda {
+                b.ask = new_page(mut pages, "", b.window)
+                b.timing = .None
+                if move new is .Some(r) {
+                    let note = "반복 작업에 넣었습니다: ${when(r)}. 한 번만 할 일이었다면 지우고 때를 빼고 다시 말해 주세요."
+                    add_routine(mut b, move r)
+                    b.notice = note
+                    write_routines(dir, b.routines) catch { _ => b.notice = "반복 작업을 저장할 수 없습니다." }
+                }
+                b.grown = true
+                b.bottom = 0.0
+                return
+            }
             let files = b.files.clone()
             if !hand(mut b, if text.is_empty() { "이 파일을 살펴봐 주세요." } else { text }, files) { return }
             b.files = []
@@ -371,7 +387,12 @@ fn act(mut b: Bot, mut pages: u64, msg: Msg) needs { std.sys.Env, std.sys.Fs, st
             keep_queue(mut b)
         }
         .StopBot(_) => { stop_bot(b.id); refresh_bot(mut b) }
-        .BotRoutine { act, .. } => routine_step(mut b, act)
+        .HideRoutines(_) => b.agenda = false
+        .BotRoutine { act, .. } => {
+            let count = b.routines.len()
+            routine_step(mut b, act)
+            if b.routines.len() > count { b.ask = new_page(mut pages, "", b.window) }
+        }
         .BotShown { i, .. } => b.shown = i
         .BotAccept(_) => {
             let blocked = apply(b.root, "$dir/base", "$dir/space/vault", b.job.changes) catch { _ => { b.notice = "반영하다가 멈췄습니다. 일부만 바뀌었을 수 있습니다."; return } }
@@ -451,7 +472,7 @@ fn face(mut v: ui.View<Msg>, key: str, icon: str, picture: ui.ImageId, side: f32
 fn face_button(mut v: ui.View<Msg>, dark: bool, key: str, label: str, icon: str, picture: ui.ImageId, side: f32, move msg: Msg) {
     let t = theme(dark)
     v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
-        v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { radius: 8.0, pad: ui.Insets.zero(), bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.24)) }), move msg)
+        v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { radius: 10.0, pad: ui.Insets.zero(), bg: .Some(ui.Color.over_srgb(t.bg, t.accent, 0.1)), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.accent, 0.24)) }), move msg)
         v.describe_label(label)
         v.col("over", ui.Box { h: .Fill, pad: ui.Insets.all(side * 0.15) }) { mut v =>
             v.decorative()
@@ -481,8 +502,7 @@ pub fn draw_bot_states(s: State, mut v: ui.View<Msg>, width: f32) {
     let muted = v.style(ui.Style { color: .Some(t.muted), font: small })
     let busy = v.style(ui.Style { color: .Some(busy_ink(s.setup.dark)), font: small })
     let strong = v.style(ui.Style { color: .Some(t.text), font: bold })
-    let item = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)) })
-    v.text("bots-title", "봇", muted)
+    let item = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 5.0), hover_bg: .Some(ui.Color.over_srgb(side_bg(s.setup.dark), t.text, 0.07)) })
     // Four show at once; the rest scroll.
     v.scroll("bots", ui.Box { h: .Fixed { pt: std.num.min<u64>(s.bots.len(), 4).to_f32() * BOT_ROW } }) { mut v =>
         for i in 0..s.bots.len() {
@@ -510,22 +530,32 @@ pub fn draw_bot_states(s: State, mut v: ui.View<Msg>, width: f32) {
 }
 
 fn draw_bots(s: State, mut v: ui.View<Msg>, width: f32) {
-    heading(mut v, s.setup.dark, "h-bots", "봇", width)
-    para(mut v, s.setup.dark, "bots-about", "이름과 역할을 정해 두고 따로 일을 맡기는 AI입니다. 봇마다 창이 하나씩 열립니다.", width)
-    for i in 0..s.bots.len() {
-        let b = s.bots[i]
-        v.row("bot${b.id}", ui.Box { w: .Fixed { pt: width }, gap: 8.0, align: .Center }) { mut v =>
-            press(mut v, s.setup.dark, "open", "열기", .OpenBot(b.id))
-            face(mut v, "icon", b.icon, b.in_main, 20.0)
-            v.label(titled(b))
-        }
-    }
+    let dark = s.setup.dark
+    let t = theme(dark)
+    let room = width - CARD_IN * 2.0
     let here = if s.vault is .Some(x) { x.root.clone() } else { "" }
-    let (mine, room): (u64, bool) = (0, false)
-    for b in s.bots { if b.root == here { if b.room { room = true } else { mine += 1 } } }
-    v.row("new", ui.Box { gap: 8.0 }) { mut v =>
-        press(mut v, s.setup.dark, "new-bot", "새 봇 만들기", .NewBot)
-        if mine > 1 && !room { press(mut v, s.setup.dark, "new-room", "단체 대화 만들기", .NewRoom) }
+    let (mine, has_room): (u64, bool) = (0, false)
+    for b in s.bots { if b.root == here { if b.room { has_room = true } else { mine += 1 } } }
+    section(mut v, dark, "bots", "봇", "이름과 역할을 정해 두고 따로 일을 맡기는 AI입니다. 봇마다 창이 하나씩 열립니다.", width) { mut v =>
+        for i in 0..s.bots.len() {
+            let b = s.bots[i]
+            let (on, what) = doing(b)
+            v.row("bot${b.id}", ui.Box { w: .Fixed { pt: room }, gap: 12.0, align: .Center }) { mut v =>
+                face(mut v, "icon", b.icon, b.in_main, 32.0)
+                v.col("who", ui.Box { gap: 3.0 }) { mut v =>
+                    let bold = ui.Font.sized(14.0, ui.FACE_MEDIUM)
+                    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+                    v.text("name", cut(mut v, titled(b), bold, room - 120.0), v.style(ui.Style { color: .Some(t.text), font: bold }))
+                    v.text("what", cut(mut v, what, small, room - 120.0), small_ink(mut v, if on { busy_ink(dark) } else { t.muted }))
+                }
+                press(mut v, dark, "open", "열기", .OpenBot(b.id))
+            }
+            hairline(mut v, dark, "line$i", room)
+        }
+        v.row("new", ui.Box { gap: 8.0 }) { mut v =>
+            press_main(mut v, dark, "new-bot", "새 봇 만들기", .NewBot)
+            if mine > 1 && !has_room { press(mut v, dark, "new-room", "단체 대화 만들기", .NewRoom) }
+        }
     }
 }
 
@@ -562,7 +592,7 @@ fn draw_crop(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
     v.row("crop-do", ui.Box { gap: 8.0 }) { mut v =>
         press(mut v, dark, "less", "네모 작게", .BotCrop { at: id, act: .Size(0.8) })
         press(mut v, dark, "more", "네모 크게", .BotCrop { at: id, act: .Size(1.25) })
-        press(mut v, dark, "use", "아이콘으로 쓰기", .BotCrop { at: id, act: .Done })
+        press_main(mut v, dark, "use", "아이콘으로 쓰기", .BotCrop { at: id, act: .Done })
         press(mut v, dark, "drop", "취소", .BotCrop { at: id, act: .Cancel })
     }
 }
@@ -579,15 +609,21 @@ pub fn draw_bot_window(s: State, id: u64, mut v: ui.View<Msg>) {
     for b in s.bots {
         if b.id != id { continue }
         v.col("bot", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
-            v.row("who", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: PAD, top: PAD, right: PAD, bottom: 8.0 } }) { mut v =>
-                face_button(mut v, s.setup.dark, "icon", "아이콘 바꾸기", b.icon, b.in_own, 36.0, .PickIcon(id))
-                v.field("name", "봇 이름", b.name, box_field(mut v, s.setup.dark, width - 44.0 - 60.0), |move name| .BotName { at: id, name })
-                press(mut v, s.setup.dark, "tune", if b.tuning { "대화" } else { "설정" }, .TuneBot(id))
+            v.row("who", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: PAD, top: PAD, right: PAD, bottom: 12.0 } }) { mut v =>
+                face_button(mut v, s.setup.dark, "icon", "아이콘 바꾸기", b.icon, b.in_own, 40.0, .PickIcon(id))
+                // Looks like a title until the pointer is over it.
+                let name = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 7.0), bg: .Some(t.bg), hover_bg: .Some(t.surface), color: .Some(t.text), font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
+                v.field("name", "봇 이름", b.name, ui.FieldSpec { w: .Fixed { pt: width - 48.0 - 8.0 - 93.0 }, style: name }, |move name| .BotName { at: id, name })
+                v.row("tune", choice_box(mut v, s.setup.dark)) { mut v =>
+                    choice(mut v, s.setup.dark, "talk", "대화", !b.tuning, .TuneBot { at: id, on: false })
+                    choice(mut v, s.setup.dark, "set", "설정", b.tuning, .TuneBot { at: id, on: true })
+                }
             }
+            v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(t.border) }) })
             if b.tuning { draw_tuning(b, mut v, s.setup.dark, width) } else {
-                draw_talk(b, mut v, s.setup.dark, width)
+                draw_talk(b, s.bots, mut v, s.setup.dark, width)
                 v.col("foot", ui.Box { gap: 8.0, pad: ui.Insets { left: PAD, top: 8.0, right: PAD, bottom: 16.0 } }) { mut v =>
-                    if !b.notice.is_empty() { para(mut v, s.setup.dark, "notice", b.notice, width) }
+                    if !b.notice.is_empty() { notice_box(mut v, s.setup.dark, "notice", b.notice, width, false) }
                     draw_ask(s, mut v, b, width)
                 }
             }
@@ -598,15 +634,15 @@ pub fn draw_bot_window(s: State, id: u64, mut v: ui.View<Msg>) {
 const STEPS_IN: f32 = 24.0
 
 /// The conversation, oldest first, with what the bot thought and did under each request.
-fn draw_talk(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
+fn draw_talk(b: Bot, bots: [Bot], mut v: ui.View<Msg>, dark: bool, width: f32) {
     let t = theme(dark)
     let id = b.id
-    let mine = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)), radius: 8.0 })
+    let mine = v.style(ui.Style { bg: .Some(t.surface), radius: 12.0 })
     let busy = v.style(ui.Style { color: .Some(busy_ink(dark)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let fold = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR), radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) })
+    let fold = v.style(ui.Style { color: .Some(t.muted), bg: .Some(t.bg), font: ui.Font.sized(11.0, ui.FACE_REGULAR), radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) })
     let all = talk(b.chat)
     let last = last_ask(all)
-    v.scroll("talk", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: PAD, top: 8.0, right: PAD, bottom: 8.0 } }) { mut v =>
+    v.scroll("talk", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: PAD, top: 16.0, right: PAD, bottom: 8.0 } }) { mut v =>
         if b.room {
             para(mut v, dark, "room-about", "이 폴더의 봇이 모두 듣는 대화입니다. @이름으로 부르면 그 봇만, 부르지 않으면 모두 답합니다. 봇마다 AI 사용량이 듭니다.", width)
         } else if all.len() == 0 { para(mut v, dark, "empty", "아래에 할 일을 적어 보내세요. 역할과 AI는 '설정'에서 정합니다.", width) }
@@ -614,12 +650,19 @@ fn draw_talk(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
         for i in all.len() - std.num.min<u64>(all.len(), TALK_MOST)..all.len() {
             let (user, text) = all[i]
             if !user {
+                let of = id
                 let (said, files) = take_made(text, b.outs)
+                if b.room && speaker(text, b, bots) is .Some(k) {
+                    of = bots[k].id
+                    let (words, theirs) = take_theirs(text, bots[k].outs)
+                    said = words
+                    files = theirs
+                }
                 if !said.is_empty() { para(mut v, dark, "say$i", said, width) }
-                for k in 0..files.len() { draw_made(files[k], "made$i.$k", id, mut v, dark, width) }
+                for k in 0..files.len() { draw_made(files[k], "made$i.$k", id, of, mut v, dark, width) }
                 continue
             }
-            v.col("ask$i", ui.Box { w: .Fixed { pt: width }, pad: ui.Insets.xy(12.0, 8.0), style: mine }) { mut v => para(mut v, dark, "text", if text.starts_with(FROM_ROOM) { first_line(text) } else { text }, width - 24.0) }
+            v.col("ask$i", ui.Box { w: .Fixed { pt: width }, pad: ui.Insets.xy(14.0, 10.0), style: mine }) { mut v => para(mut v, dark, "text", if text.starts_with(FROM_ROOM) { first_line(text) } else { text }, width - 28.0) }
             let now = i == last
             let at_work = now && b.job.running
             if !at_work && !(if now { !b.job.log.is_empty() } else { b.kept.contains(i) }) { continue }
@@ -635,31 +678,33 @@ fn draw_talk(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
                 }
             }
         }
-        if !b.job.running && !b.job.problem.is_empty() { para(mut v, dark, "trouble", b.job.problem, width) }
+        if !b.job.running && !b.job.problem.is_empty() { notice_box(mut v, dark, "trouble", b.job.problem, width, true) }
         if b.wants is .Some(both) {
             let (server, why) = both
-            heading(mut v, dark, "h-wants", "외부 프로그램을 써도 될까요?", width)
-            para(mut v, dark, "wants", "${server.name}: ${server.about}\n실행할 명령: ${std.text.join(server.words, " ")}\n봇이 말한 이유: $why\n\n다른 사람이 만든 프로그램입니다. 이 봇의 폴더만 읽고 쓸 수 있게 가두지만 인터넷은 쓸 수 있어, 봇 폴더의 내용(vault 사본 포함)이 밖으로 나갈 수 있습니다.", width)
-            v.row("allow", ui.Box { gap: 8.0 }) { mut v =>
-                press(mut v, dark, "yes", "허락", .Allow { at: id, yes: true })
-                press(mut v, dark, "no", "거절", .Allow { at: id, yes: false })
+            section(mut v, dark, "wanted", "외부 프로그램을 써도 될까요?", "다른 사람이 만든 프로그램입니다.", width) { mut v =>
+                para(mut v, dark, "wants", "${server.name}: ${server.about}\n실행할 명령: ${std.text.join(server.words, " ")}\n봇이 말한 이유: $why\n\n이 봇의 폴더만 읽고 쓸 수 있게 가두지만 인터넷은 쓸 수 있어, 봇 폴더의 내용(vault 사본 포함)이 밖으로 나갈 수 있습니다.", width - CARD_IN * 2.0)
+                v.row("allow", ui.Box { gap: 8.0 }) { mut v =>
+                    press(mut v, dark, "yes", "허락", .Allow { at: id, yes: true })
+                    press(mut v, dark, "no", "거절", .Allow { at: id, yes: false })
+                }
             }
         }
-        if b.job.changes.len() > 0 && !b.job.review.is_empty() { para(mut v, dark, "review", "검사 결과: ${b.job.review}", width) }
+        if b.job.changes.len() > 0 && !b.job.review.is_empty() { notice_box(mut v, dark, "review", "검사 결과: ${b.job.review}", width, false) }
         draw_changes(b.job, b.shown, id, mut v, dark, width)
+        if b.agenda { draw_routines(b, mut v, dark, width) }
     }
 }
 
-/// A file the bot made: its name opens it.
-fn draw_made(path: str, key: str, id: u64, mut v: ui.View<Msg>, dark: bool, width: f32) {
+/// A file that bot `of` made, in the window of bot `id`: its name opens it.
+fn draw_made(path: str, key: str, id: u64, of: u64, mut v: ui.View<Msg>, dark: bool, width: f32) {
     let t = theme(dark)
     let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
-    let link = v.style(ui.Style { color: .Some(t.accent), font, radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)) })
-    v.row(key, ui.Box { w: .Fixed { pt: width }, gap: 8.0, align: .Center, pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(t.surface), radius: 8.0 }) }) { mut v =>
-        v.button_styled("open", cut(mut v, path, font, width - 250.0), link, .OpenMade { at: id, path: path.clone() })
+    let link = v.style(ui.Style { color: .Some(t.accent), bg: .Some(card(dark)), font, radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)) })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, gap: 8.0, align: .Center, pad: ui.Insets.all(8.0), style: v.style(card_style(dark)) }) { mut v =>
+        v.button_styled("open", cut(mut v, path, font, width - 250.0), link, .OpenMade { at: id, of, path: path.clone() })
         v.row("gap", ui.Box { w: .Fill }) { _ => }
-        press(mut v, dark, "where", "폴더에서 보기", .FindMade { at: id, path: path.clone() })
-        press(mut v, dark, "save", "다른 곳에 저장", .SaveMade { at: id, path: path.clone() })
+        press(mut v, dark, "where", "폴더에서 보기", .FindMade { at: id, of, path: path.clone() })
+        press(mut v, dark, "save", "다른 곳에 저장", .SaveMade { at: id, of, path: path.clone() })
     }
 }
 
@@ -667,47 +712,61 @@ fn draw_made(path: str, key: str, id: u64, mut v: ui.View<Msg>, dark: bool, widt
 fn draw_tuning(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
     let t = theme(dark)
     let id = b.id
-    v.scroll("tuning", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: PAD, top: 8.0, right: PAD, bottom: PAD } }) { mut v =>
-        if !b.notice.is_empty() { para(mut v, dark, "notice", b.notice, width) }
-        if b.crop.pixels.len() > 0 {
-            draw_crop(b, mut v, dark, width)
-        } else if b.picking {
-            let all = icons()
-            let per = std.num.max<u64>((width / 40.0).to_u64(), 1)
-            for from in 0..(all.len() + per - 1) / per {
-                v.row("icons$from", ui.Box { gap: 4.0 }) { mut v =>
-                    for k in from * per..std.num.min<u64>((from + 1) * per, all.len()) { face_button(mut v, dark, "pick$k", all[k], all[k], ui.ImageId.none(), 36.0, .BotIcon { at: id, icon: all[k].clone() }) }
+    let room = width - CARD_IN * 2.0
+    v.scroll("tuning", ui.Box { ..page_box(mut v, dark) }) { mut v =>
+        if !b.notice.is_empty() { notice_box(mut v, dark, "notice", b.notice, width, false) }
+        if b.crop.pixels.len() > 0 || b.picking {
+            section(mut v, dark, "face", "아이콘", "", width) { mut v =>
+                if b.crop.pixels.len() > 0 { draw_crop(b, mut v, dark, room); return }
+                let all = icons()
+                let per = std.num.max<u64>((room / 44.0).to_u64(), 1)
+                for from in 0..(all.len() + per - 1) / per {
+                    v.row("icons$from", ui.Box { gap: 6.0 }) { mut v =>
+                        for k in from * per..std.num.min<u64>((from + 1) * per, all.len()) { face_button(mut v, dark, "pick$k", all[k], all[k], ui.ImageId.none(), 38.0, .BotIcon { at: id, icon: all[k].clone() }) }
+                    }
                 }
+                press(mut v, dark, "own-picture", "내 그림 고르기", .PickPicture(id))
             }
-            press(mut v, dark, "own-picture", "내 그림 고르기", .PickPicture(id))
         }
         if !b.room {
-            heading(mut v, dark, "h-about", "역할", width)
-            draw_page(mut v, dark, "about", "예: 회의록을 정리하는 비서. 첫 줄이 이름 옆에 보입니다.", b.about, 54.0, width, |move change| .BotAbout { at: id, change: move change })
-            heading(mut v, dark, "h-ai", "AI", width)
-            v.row("ais", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                let item = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), bg: .Some(t.surface) }
-                let on = v.style(item.with_bg(ui.Color.over_srgb(t.surface, t.accent, 0.35)))
-                let off = v.style(item)
-                for ai in CLAUDE..OPEN_API + 1 { v.button_styled("ai${ai}", ai_name(ai), if ai == b.ai { on } else { off }, .BotAi { at: id, ai }) }
+            v.col("role", ui.Box { w: .Fixed { pt: width }, gap: 10.0 }) { mut v =>
+                section_name(mut v, dark, "역할", "봇이 늘 지키는 일과 태도입니다. 첫 줄이 이름 옆에 보입니다.", width)
+                draw_page(mut v, dark, "about", "예: 회의록을 정리하는 비서", b.about, 64.0, width, |move change| .BotAbout { at: id, change: move change })
             }
-            press(mut v, dark, "out", "만든 파일 보기", .ShowOut(id))
+            section(mut v, dark, "brain", "AI", "이 봇이 쓸 AI입니다. 연결은 메인 창의 AI에서 합니다.", width) { mut v =>
+                choices(mut v, dark, "ais", room, 400.0) { mut v =>
+                    for ai in CLAUDE..OPEN_API + 1 { choice(mut v, dark, "ai${ai}", ai_name(ai), ai == b.ai, .BotAi { at: id, ai }) }
+                }
+            }
         }
         draw_routines(b, mut v, dark, width)
-        if !b.room { draw_memory(b, mut v, dark, width) }
-        heading(mut v, dark, "h-telegram", "텔레그램", width)
-        if !b.link.problem.is_empty() { para(mut v, dark, "tg-trouble", b.link.problem, width) }
-        if b.link.name.is_empty() {
-            para(mut v, dark, "tg-how", "텔레그램에서 @BotFather에게 /newbot을 보내 봇을 만들고, 받은 토큰을 입력하세요. 토큰은 ${safe_name()}에만 저장합니다.", width)
-            press(mut v, dark, "tg-link", "토큰 입력", .LinkBot(id))
-        } else {
-            para(mut v, dark, "tg-state", if b.link.chat.is_empty() { "텔레그램에서 @${b.link.name}에게 이 번호를 보내세요: ${b.link.code}" } else { "@${b.link.name}에 연결됨. 앱이 켜져 있는 동안 답합니다." }, width)
-            press(mut v, dark, "tg-cut", "연결 끊기", .CutBot(id))
+        if !b.room {
+            section(mut v, dark, "made", "만든 파일", "", width) { mut v =>
+                v.row("files", ui.Box { w: .Fixed { pt: room }, gap: 10.0, align: .Center }) { mut v =>
+                    v.row("count", ui.Box {}) { mut v => v.label(if b.outs.len() == 0 { "아직 없습니다." } else { "${b.outs.len()}개" }) }
+                    press(mut v, dark, "out", "만든 파일 보기", .ShowOut(id))
+                }
+            }
+            draw_memory(b, mut v, dark, width)
         }
-        para(mut v, dark, "vault", if b.root.is_empty() { "연결된 vault 없음" } else { "vault: ${b.root}" }, width)
-        v.row("end", ui.Box { gap: 8.0 }) { mut v =>
-            if !b.room { press(mut v, dark, "copy", "봇 복제", .CopyBot(id)) }
-            press(mut v, dark, "delete", if b.room { "대화 치우기" } else { "봇 치우기" }, .DeleteBot(id))
+        section(mut v, dark, "telegram", "텔레그램", "앱이 켜져 있는 동안 텔레그램에서도 이 봇과 대화합니다.", width) { mut v =>
+            if !b.link.problem.is_empty() { notice_box(mut v, dark, "tg-trouble", b.link.problem, room, true) }
+            if b.link.name.is_empty() {
+                para(mut v, dark, "tg-how", "텔레그램에서 @BotFather에게 /newbot을 보내 봇을 만들고, 받은 토큰을 입력하세요. 토큰은 ${safe_name()}에만 저장합니다.", room)
+                press(mut v, dark, "tg-link", "토큰 입력", .LinkBot(id))
+            } else {
+                para(mut v, dark, "tg-state", if b.link.chat.is_empty() { "텔레그램에서 @${b.link.name}에게 이 번호를 보내세요: ${b.link.code}" } else { "@${b.link.name}에 연결됨" }, room)
+                press_drop(mut v, dark, "tg-cut", "연결 끊기", .CutBot(id))
+            }
+        }
+        section(mut v, dark, "manage", if b.room { "대화 관리" } else { "봇 관리" }, "", width) { mut v =>
+            v.text("vault-name", "연결된 vault", small_ink(mut v, t.muted))
+            para(mut v, dark, "vault", if b.root.is_empty() { "없음" } else { b.root }, room)
+            hairline(mut v, dark, "line", room)
+            v.row("end", ui.Box { gap: 8.0 }) { mut v =>
+                if !b.room { press(mut v, dark, "copy", "봇 복제", .CopyBot(id)) }
+                press_drop(mut v, dark, "delete", if b.room { "대화 치우기" } else { "봇 치우기" }, .DeleteBot(id))
+            }
         }
     }
 }

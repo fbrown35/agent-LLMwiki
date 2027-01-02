@@ -111,7 +111,7 @@ Press 'AI'
 Wait 'window started a worker' { Test-Path "$data\ai-status" }
 "status: $((Get-Content "$data\ai-status") -join ' ')"
 Is 'Claude found' ((Get-Content "$data\ai-status")[0] -eq 'yes')
-Press 'AGENTS'
+Press '에이전트'
 Press '열기'
 Press '중지'
 Wait 'job and its AI stopped' { $job.HasExited -and !(Get-Process claude -ErrorAction Ignore) }

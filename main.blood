@@ -1,17 +1,9 @@
 /// A viewer for a folder of Markdown notes: a list, a note, and a map of the links. Only the
-/// AGENTS screen and the bots' windows write to the folder, and only when told to.
+/// agents screen and the bots' windows write to the folder, and only when told to.
 namespace vault_viewer
 
 const SIDE: f32 = 260.0
 const PAD: f32 = 32.0
-
-fn theme(dark: bool) -> ui.Theme {
-    if dark { return ui.Theme { accent: ui.Color.srgb(150u8, 130u8, 245u8, 1.0), ..ui.Theme.dark() } }
-    ui.Theme { accent: ui.Color.srgb(105u8, 80u8, 215u8, 1.0), ..ui.Theme.light() }
-}
-
-/// The color of something at work.
-fn busy_ink(dark: bool) -> ui.Color { if dark { ui.Color.srgb(110u8, 215u8, 140u8, 1.0) } else { ui.Color.srgb(20u8, 125u8, 65u8, 1.0) } }
 
 pub enum Msg {
     Pick
@@ -48,14 +40,15 @@ pub enum Msg {
     TakeGhost(u64)
     SendQueued { at: u64, i: u64 }
     DropQueued { at: u64, i: u64 }
-    OpenMade { at: u64, path: str }
-    FindMade { at: u64, path: str }
-    SaveMade { at: u64, path: str }
+    OpenMade { at: u64, of: u64, path: str }
+    FindMade { at: u64, of: u64, path: str }
+    SaveMade { at: u64, of: u64, path: str }
     NewBot
     NewRoom
     CopyBot(u64)
     ShowMemory(u64)
     BotRoutine { at: u64, act: RoutineAct }
+    HideRoutines(u64)
     OpenBot(u64)
     CloseBot(u64)
     DeleteBot(u64)
@@ -63,7 +56,7 @@ pub enum Msg {
     BotAi { at: u64, ai: u64 }
     PickIcon(u64)
     /// Turns between the conversation and the settings.
-    TuneBot(u64)
+    TuneBot { at: u64, on: bool }
     ShowSteps { at: u64, i: u64 }
     BotIcon { at: u64, icon: str }
     PickPicture(u64)
@@ -344,47 +337,59 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 fn draw_side(s: State, mut v: ui.View<Msg>) {
-    let t = theme(s.setup.dark)
+    let dark = s.setup.dark
+    let t = theme(dark)
     // The close, minimize and zoom buttons sit over the top left corner.
-    let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: 12.0, top: 36.0, right: 12.0, bottom: 12.0 } })
-    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let lively = v.style(ui.Style { color: .Some(busy_ink(s.setup.dark)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let item = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)) }
-    let plain = v.style(item)
-    let chosen = v.style(item.with_bg(ui.Color.over_srgb(t.surface, t.accent, 0.35)))
-    v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 8.0, style: side }) { mut v =>
-        v.row("top", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("pick", "폴더 열기", .Pick)
-            if s.setup.dark { v.button("light", "라이트 모드", .Dark(false)) } else { v.button("dark", "다크 모드", .Dark(true)) }
+    let side = v.style(ui.Style { bg: .Some(side_bg(dark)), pad: ui.Insets { left: 12.0, top: 42.0, right: 12.0, bottom: 12.0 } })
+    let muted = small_ink(mut v, t.muted)
+    let lively = small_ink(mut v, busy_ink(dark))
+    let quiet = v.style(ui.Style { color: .Some(t.muted), bg: .Some(side_bg(dark)), hover_color: .Some(t.text), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), radius: 6.0, pad: ui.Insets.xy(10.0, 4.0), hover_bg: .Some(ui.Color.over_srgb(side_bg(dark), t.text, 0.07)) })
+    v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: side }) { mut v =>
+        v.col("vault", ui.Box { gap: 3.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            let strong = ui.Font.sized(16.0, ui.FACE_BOLD)
+            v.text("name", if s.vault is .Some(vault) { cut(mut v, base_name(vault.root), strong, SIDE - 44.0) } else { "Vault Viewer" }, v.style(ui.Style { color: .Some(t.text), font: strong }))
+            if s.vault is .Some(vault) { v.text("count", "노트 ${vault.notes.len()}개, 연결 ${vault.edges.len()}개", muted) }
+            if !s.problem.is_empty() { v.text_box("problem", s.problem, .Fixed { pt: SIDE - 44.0 }, .Hug, small_ink(mut v, bad_ink(dark))) }
         }
-        if s.vault is .Some(vault) {
-            v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
-                v.button("note", "노트", .ShowMap(false))
-                v.button("map", "그래프", .ShowMap(true))
-                v.button("ai", "AI", .ShowAi)
-                if s.map && !s.ai && !s.agents { v.button("fit", "전체 보기", .Fit) }
+        if !(s.vault is .None) {
+            let reading = !s.ai && !s.agents
+            v.col("tabs", ui.Box { gap: 2.0 }) { mut v =>
+                nav(mut v, dark, "note", "doc.text", "노트", reading && !s.map, .ShowMap(false))
+                nav(mut v, dark, "map", "globe", "그래프", reading && s.map, .ShowMap(true))
+                nav(mut v, dark, "agents", "person", "에이전트", s.agents, .ShowAgents)
+                nav(mut v, dark, "ai", "link", "AI", s.ai && !s.agents, .ShowAi)
             }
-            v.text("count", "${base_name(vault.root)} · 노트 ${vault.notes.len()} · 연결 ${vault.edges.len()}", muted)
-            if !s.problem.is_empty() { v.text("problem", s.problem, muted) }
-            v.row("agents", ui.Box { style: if s.agents { chosen } else { plain } }) { mut v =>
-                v.on_click(.ShowAgents)
-                v.label("AGENTS")
-            }
-            for i in 0..s.users.len() {
-                let (who, busy) = s.users[i]
-                v.text("user${i}", if busy { "● $who 사용 중" } else { "○ $who 연결됨" }, if busy { lively } else { muted })
+            if s.users.len() > 0 {
+                v.col("users", ui.Box { gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    for i in 0..s.users.len() {
+                        let (who, busy) = s.users[i]
+                        v.text("user${i}", if busy { "● $who 사용 중" } else { "○ $who 연결됨" }, if busy { lively } else { muted })
+                    }
+                }
             }
         }
         v.col("gap", ui.Box { h: .Fill }) { _ => }
         draw_bot_states(s, mut v, SIDE - 24.0)
+        v.col("foot", ui.Box { gap: 6.0 }) { mut v =>
+            v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(side_bg(dark), t.text, 0.1)) }) })
+            v.row("top", ui.Box { gap: 4.0 }) { mut v =>
+                v.button_styled("pick", "폴더 열기", quiet, .Pick)
+                v.row("between", ui.Box {}) { _ => }
+                if dark { v.button_styled("light", "라이트 모드", quiet, .Dark(false)) } else { v.button_styled("dark", "다크 모드", quiet, .Dark(true)) }
+            }
+        }
     }
 }
 
 fn draw_welcome(s: State, mut v: ui.View<Msg>) {
-    let t = theme(s.setup.dark)
-    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
-        v.label("LLM wiki 폴더를 열면 노트와 그래프가 보입니다.")
-        if !s.problem.is_empty() { v.text("problem", s.problem, v.style(ui.Style { color: .Some(t.muted) })) }
+    let dark = s.setup.dark
+    let t = theme(dark)
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+        v.icon_styled("icon", "folder", ui.Size { w: 44.0, h: 44.0 }, ui.IconSpec { tint: .Color { color: t.accent } }, ui.StyleId.none())
+        page_title(mut v, dark, "위키 폴더를 열어 주세요")
+        v.text("about", "폴더 안의 노트와, 노트끼리 이어진 그래프를 보여 줍니다.", v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) }))
+        press_main(mut v, dark, "open", "폴더 고르기", .Pick)
+        if !s.problem.is_empty() { v.text("problem", s.problem, small_ink(mut v, bad_ink(dark))) }
     }
 }
 
@@ -455,7 +460,7 @@ fn wrap(mut v: ui.View<Msg>, segs: [Seg], size: f32, heavy: bool, width: f32) ->
 fn draw_segs(mut v: ui.View<Msg>, dark: bool, key: str, segs: [Seg], size: f32, heavy: bool, width: f32) {
     let t = theme(dark)
     let lines = wrap(mut v, segs, size, heavy, width)
-    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 5.0 }) { mut v =>
+    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: size * 0.4 }) { mut v =>
         for i in 0..lines.len() {
             v.row_ix(i, ui.Box { min_h: size * 1.25 }) { mut v =>
                 for j in 0..lines[i].len() {
@@ -483,19 +488,21 @@ fn note_key(vault: Vault, i: u64) -> str { "${vault.root}/${vault.notes[i].path}
 
 fn draw_note(s: State, vault: Vault, mut v: ui.View<Msg>) {
     let t = theme(s.setup.dark)
-    let width = std.f32.min(std.f32.max(v.width() - SIDE - PAD * 2.0, 200.0), 760.0)
+    let width = std.f32.min(std.f32.max(v.width() - SIDE - PAD * 2.25, 200.0), 740.0)
     if s.open >= vault.notes.len() {
         v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.label("이 폴더에는 .md 노트가 없습니다.") }
         return
     }
     let note = vault.notes[s.open]
-    v.scroll(note_key(vault, s.open), ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(PAD) }) { mut v =>
-        draw_segs(mut v, s.setup.dark, "title", [Seg { text: note.name.clone() }], 26.0, true, width)
+    v.scroll(note_key(vault, s.open), ui.Box { h: .Fill, gap: 13.0, pad: ui.Insets { left: PAD * 1.25, top: PAD * 1.25, right: PAD, bottom: PAD * 2.0 } }) { mut v =>
+        draw_segs(mut v, s.setup.dark, "title", [Seg { text: note.name.clone() }], 28.0, true, width)
         for i in 0..note.pieces.len() {
             let p = note.pieces[i]
             let inset = p.quote.to_f32() * 16.0 + p.indent.to_f32() * 22.0
             let room = std.f32.max(width - inset, 120.0)
-            v.row_ix(i, ui.Box {}) { mut v =>
+            // A heading stands nearer to what it is over than to what came before.
+            let above: f32 = if i > 0 && p.shape is .Heading(_) { 14.0 } else { 0.0 }
+            v.row_ix(i, ui.Box { pad: ui.Insets { left: 0.0, top: above, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.spacer("in", .Fixed { pt: std.f32.max(inset - 22.0, 0.0) }, .Fixed { pt: 1.0 })
                 if inset > 0.0 {
                     v.text_box("mark", if p.quote > 0 && p.marker.is_empty() { "│" } else { p.marker }, .Fixed { pt: 22.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
@@ -505,7 +512,7 @@ fn draw_note(s: State, vault: Vault, mut v: ui.View<Msg>) {
                     .Heading(level) => draw_segs(mut v, s.setup.dark, "h", p.cells[0], std.f32.max(26.0 - level.to_f32() * 3.0, 15.0), true, room)
                     .Rule => v.rect("rule", ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(t.border) }) })
                     .Code => {
-                        let box = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(12.0) })
+                        let box = v.style(ui.Style { bg: .Some(t.surface), radius: 10.0, pad: ui.Insets.all(12.0) })
                         v.col("code", ui.Box { w: .Fixed { pt: room }, style: box }) { mut v =>
                             let mono: Vec<Seg> = []
                             for c in p.cells[0] { mono.push(Seg { text: c.text.clone(), ink: Ink { code: true }, link: c.link }) }
@@ -514,9 +521,14 @@ fn draw_note(s: State, vault: Vault, mut v: ui.View<Msg>) {
                     }
                     .Row { header } => {
                         let each = room / std.num.max<u64>(p.cells.len(), 1).to_f32()
-                        for c in 0..p.cells.len() {
-                            draw_segs(mut v, s.setup.dark, "t${c}", p.cells[c], 14.0, header, std.f32.max(each - 8.0, 24.0))
-                            v.spacer("g${c}", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+                        v.col("row", ui.Box { w: .Fixed { pt: room }, gap: 9.0 }) { mut v =>
+                            v.row("cells", ui.Box {}) { mut v =>
+                                for c in 0..p.cells.len() {
+                                    draw_segs(mut v, s.setup.dark, "t${c}", p.cells[c], 14.0, header, std.f32.max(each - 8.0, 24.0))
+                                    v.spacer("g${c}", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+                                }
+                            }
+                            hairline(mut v, s.setup.dark, "line", room)
                         }
                     }
                 }
@@ -532,8 +544,9 @@ fn draw_map(s: State, vault: Vault, mut v: ui.View<Msg>) {
     let w = std.f32.max(v.width() - SIDE, 100.0)
     let h = std.f32.max(v.height(), 100.0)
     let cam = view_camera(s, w, h)
-    let line = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.over_srgb(t.bg, t.text, 0.28) }
+    let line = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.over_srgb(t.bg, t.text, 0.18) }
     let held = !(s.grab is .None)
+    v.stack("over", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
     v.stack("map", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         // One canvas holds 256 lines, so a big vault gets several.
         let from: u64 = 0
@@ -556,7 +569,7 @@ fn draw_map(s: State, vault: Vault, mut v: ui.View<Msg>) {
                 let p = cam.to_view(s.at[i], w, h)
                 if p.x < -100.0 || p.y < -30.0 || p.x > w + 100.0 || p.y > h + 30.0 { continue }
                 let r = cam.dot(s.radii[i])
-                v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x - r, p.y - r, r * 2.0, r * 2.0), fill: if i == s.open { t.accent } else { t.muted }, radius: r })
+                v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x - r, p.y - r, r * 2.0, r * 2.0), fill: if i == s.open { t.accent } else { ui.Color.over_srgb(t.bg, t.accent, 0.45) }, radius: r })
                 // Names only when there is room to read them.
                 if cam.zoom > 0.7 || s.at.len() <= 40 || i == s.open {
                     v.paint_text(vault.notes[i].name, ui.PaintText {
@@ -578,6 +591,8 @@ fn draw_map(s: State, vault: Vault, mut v: ui.View<Msg>) {
             .Wheel { dy, .. } => .Send(.Zoom { by: std.f32.exp(-dy * 0.01), at, w, h })
             _ => .Pass
         }
+    }
+    v.col("tools", ui.Box { w: .Hug, pad: ui.Insets.all(16.0) }) { mut v => press(mut v, s.setup.dark, "fit", "전체 보기", .Fit) }
     }
 }
 
@@ -620,8 +635,8 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             return
         }
         .ShowOut(at) => { ui.desktop.reveal_file("${bot_dir(at)}/space/out") catch { _ => {} }; return }
-        .OpenMade { at, path } => {
-            let file = "${bot_dir(at)}/space/out/$path"
+        .OpenMade { at, of, path } => {
+            let file = "${bot_dir(of)}/space/out/$path"
             if !(std.sys.Fs.exists(file) ?? false) { tell_bot(mut s, at, "파일이 없습니다: $path"); return }
             tell_bot(mut s, at, "")
             if is_shown(path) { open_file(file) catch { Trouble { text } => tell_bot(mut s, at, text) }; return }
@@ -629,13 +644,13 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             tell_bot(mut s, at, "실행될 수 있는 파일이라 바로 열지 않고 폴더에서 보여 드립니다: $path")
             return
         }
-        .FindMade { at, path } => {
-            ui.desktop.reveal_file("${bot_dir(at)}/space/out/$path") catch { _ => tell_bot(mut s, at, "파일을 찾을 수 없습니다: $path") }
+        .FindMade { at, of, path } => {
+            ui.desktop.reveal_file("${bot_dir(of)}/space/out/$path") catch { _ => tell_bot(mut s, at, "파일을 찾을 수 없습니다: $path") }
             return
         }
-        .SaveMade { at, path } => {
+        .SaveMade { at, of, path } => {
             let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("다른 곳에 저장"), default_name: .Some(base_name(path)), allowed_extensions: if on_windows() { ending(path) } else { [] } }) catch { _ => { tell_bot(mut s, at, "저장 창을 열 수 없습니다."); return } }
-            if picked is .Some(to) { tell_bot(mut s, at, save_made("${bot_dir(at)}/space/out/$path", slashed(to))) }
+            if picked is .Some(to) { tell_bot(mut s, at, save_made("${bot_dir(of)}/space/out/$path", slashed(to))) }
             return
         }
         // The memory lies beside it.

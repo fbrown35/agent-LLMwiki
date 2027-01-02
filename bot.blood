@@ -351,9 +351,9 @@ fn bot_work(id: u64, dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     let answer = ""
     for _ in 0..HELPS + 1 {
         if std.sys.Fs.exists("$space/need.json")? { std.sys.Fs.remove("$space/need.json")? }
-        answer = ask_bot(a, ai, dir, bot_brief(ai, dir, name, about, on, !root.is_empty(), "${memory_part(space, long)}\n${mates_part(mates(id))}"), "## 지금까지의 대화 (마지막이 지금 할 일)\n\n${tail(all, PAST_MOST)}$help", on)?
+        answer = ask_bot(a, ai, dir, bot_brief(ai, dir, name, about, on, !root.is_empty(), "${memory_part(space, long)}\n${routines_part(read_routines(dir))}\n${mates_part(mates(id))}"), "## 지금까지의 대화 (마지막이 지금 할 일)\n\n${tail(all, PAST_MOST)}$help", on)?
         let need = std.sys.Fs.read_text("$space/need.json") catch { _ => break }
-        let said = if told(need) is .Some(both) { let (to, message) = both; tell(id, to, message) } else if ai > CODEX { "MCP는 쓸 수 없습니다. 다른 방법으로 하거나, 할 수 없으면 그렇게 알려 주세요." } else {
+        let said = if told(need) is .Some(both) { let (to, message) = both; tell(id, to, message) } else if ask_repeat(dir, need) is .Some(kept) { kept } else if ai > CODEX { "MCP는 쓸 수 없습니다. 다른 방법으로 하거나, 할 수 없으면 그렇게 알려 주세요." } else {
             let .Some(got) = give_help(dir, need, mut on)? else { break }
             got
         }
