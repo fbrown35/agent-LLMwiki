@@ -1,6 +1,6 @@
 Package {
     name: "vault_viewer"
-    version: "0.6.0"
+    version: "0.6.1"
     entry: "vault_viewer.main"
     // No console window beside the app's own.
     ffi: Ffi { windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }

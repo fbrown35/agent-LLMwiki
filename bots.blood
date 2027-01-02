@@ -49,6 +49,8 @@ pub struct Bot {
     pub routines: Vec<Routine> = []
     /// The routine whose time shows, and whether the list of them shows in the conversation.
     pub timing: Option<u64> = .None
+    /// The repeating task whose whole text is shown.
+    pub detail: Option<u64> = .None
     pub agenda: bool = false
     pub shown: u64 = 0
     pub notice: str = ""

@@ -89,6 +89,12 @@ test "routines are kept, and both kinds of window draw" {
         bot_step(mut s, .SendBot(1))
         assert s.bots[0].agenda && !s.bots[0].job.running && s.bots[0].chat.is_empty() && page_text(s.bots[0].ask).is_empty()
         bot_step(mut s, .BotRoutine { at: 1, act: .Pick(0) })
+        assert s.bots[0].detail is .None
+        bot_step(mut s, .BotRoutine { at: 1, act: .Detail(0) })
+        assert s.bots[0].detail == .Some(0) && s.bots[0].timing == .Some(0)
+        bot_step(mut s, .BotRoutine { at: 1, act: .Pick(0) })
+        bot_step(mut s, .BotRoutine { at: 1, act: .Pick(0) })
+        assert s.bots[0].detail is .None && s.bots[0].timing == .Some(0)
         bot_step(mut s, .BotRoutine { at: 1, act: .Often { i: 0, often: 2 } })
         bot_step(mut s, .BotRoutine { at: 1, act: .Hour { i: 0, hour: 18 } })
         assert s.bots[0].timing == .Some(0) && when(read_routines(bot_dir(1))[0]) == "평일 18시"

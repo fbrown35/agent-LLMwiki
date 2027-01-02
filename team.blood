@@ -242,7 +242,7 @@ fn room_work(id: u64, dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process
 /// `often`: 0 every hour, 1 every day, 2 on weekdays, 3 to 9 on one day of the week, from Monday.
 pub struct Routine { pub on: bool = true, pub often: u64 = 1, pub hour: u64 = 9, pub last: i64 = 0, pub task: str = "" }
 
-pub enum RoutineAct { Add, Pick(u64), Often { i: u64, often: u64 }, Hour { i: u64, hour: u64 }, Flip(u64), Drop(u64) }
+pub enum RoutineAct { Add, Pick(u64), Detail(u64), Often { i: u64, often: u64 }, Hour { i: u64, hour: u64 }, Flip(u64), Drop(u64) }
 
 const DAY: i64 = 86_400
 
@@ -454,7 +454,8 @@ fn add_routine(mut b: Bot, move r: Routine) needs { std.sys.Clock } {
 
 fn routine_step(mut b: Bot, act: RoutineAct) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match act {
-        .Pick(i) => { b.timing = if b.timing == .Some(i) { .None } else { .Some(i) }; b.grown = true; return }
+        .Pick(i) => { b.timing = if b.timing == .Some(i) { .None } else { .Some(i) }; b.detail = .None; b.grown = true; return }
+        .Detail(i) => { b.detail = if b.detail == .Some(i) { .None } else { .Some(i) }; return }
         .Often { i, often } => if i < b.routines.len() { b.routines[i].often = often; b.routines[i].last = now_secs() }
         // With a new time it waits for the next one, also when today's is over.
         .Hour { i, hour } => if i < b.routines.len() { b.routines[i].hour = hour; b.routines[i].last = now_secs() }
@@ -468,7 +469,7 @@ fn routine_step(mut b: Bot, act: RoutineAct) needs { std.sys.Env, std.sys.Fs, st
             // Turned on again, it waits for its next time.
             b.routines[i].last = now_secs()
         }
-        .Drop(i) => if i < b.routines.len() { let _ = b.routines.remove(i) catch { _ => return }; b.timing = .None }
+        .Drop(i) => if i < b.routines.len() { let _ = b.routines.remove(i) catch { _ => return }; b.timing = .None; b.detail = .None }
     }
     write_routines(bot_dir(b.id), b.routines) catch { _ => b.notice = "반복 작업을 저장할 수 없습니다." }
 }
@@ -487,13 +488,21 @@ fn draw_routines(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
             let r = b.routines[i]
             let open = b.timing == .Some(i)
             let line = v.style(ui.Style { color: .Some(if r.on { t.text } else { t.muted }), font, radius: 8.0, pad: ui.Insets.xy(8.0, 7.0), bg: if open { .Some(ui.Color.over_srgb(card(dark), t.accent, 0.12)) } else { .Some(card(dark)) }, hover_bg: .Some(ui.Color.over_srgb(card(dark), t.accent, 0.16)) })
+            let name = "${if open { "▾" } else { "▸" }}  ${when(r)}   ${r.task}"
+            let short = cut(mut v, name, font, room - 64.0)
             v.row("row$i", ui.Box { w: .Fixed { pt: room }, gap: 10.0, align: .Center }) { mut v =>
-                v.button_box("routine", cut(mut v, "${if open { "▾" } else { "▸" }}  ${when(r)}   ${r.task}", font, room - 64.0), .Fixed { pt: room - 46.0 }, .Hug, line, .BotRoutine { at: id, act: .Pick(i) })
+                v.button_box("routine", short, .Fixed { pt: room - 46.0 }, .Hug, line, .BotRoutine { at: id, act: .Pick(i) })
                 flip(mut v, dark, "flip", "${when(r)} ${first_line(r.task)} 켜기", r.on, .BotRoutine { at: id, act: .Flip(i) })
             }
             if open {
                 v.col("timing$i", ui.Box { gap: 12.0, pad: ui.Insets { left: STEPS_IN, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
-                    para(mut v, dark, "task", r.task, room - STEPS_IN)
+                    // The line above says it all when nothing of it was cut.
+                    if short != name {
+                        let more = b.detail == .Some(i)
+                        let fold = v.style(ui.Style { color: .Some(t.muted), bg: .Some(card(dark)), hover_color: .Some(t.text), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), radius: 6.0, pad: ui.Insets.xy(0.0, 3.0) })
+                        v.button_styled("detail", if more { "▾ 세부 내용 감추기" } else { "▸ 세부 내용 보기" }, fold, .BotRoutine { at: id, act: .Detail(i) })
+                        if more { para(mut v, dark, "task", r.task, room - STEPS_IN) }
+                    }
                     choices(mut v, dark, "often", room - STEPS_IN, 450.0) { mut v =>
                         for k in 0..10 { choice(mut v, dark, "often$k", often_name(k), k == r.often, .BotRoutine { at: id, act: .Often { i, often: k } }) }
                     }
