@@ -13,6 +13,7 @@
 - 음성 입력과 음성 명령 (맥)
 - 봇마다 기억과 스스로 만든 스킬을 쌓음
 - 반복 작업 (앱이 켜져 있을 때). 대화창에 "반복 작업"이나 "일정"이라고 하면 목록이 나오고, 눌러서 시간을 바꿈. "매일 9시에 뉴스 정리"처럼 때로 시작하는 말은 바로, "위 내용을 반복 작업으로 만들어줘" 같은 말은 봇이 알아듣고 목록에 넣음
+- 봇이 대화를 보고 필요한 스킬과 MCP를 여러 저장소(skills.sh에 있는 GitHub 저장소, 알려 준 GitHub 저장소, 공식 MCP 목록, npm)에서 찾아옴. 내용을 보고 허락한 것만 쓰고, 언제든 지울 수 있음
 - 같은 폴더의 봇끼리 일을 부탁하고, 단체 대화에서 @이름으로 불러 함께 답함
 - 봇 복제 (대화, 텔레그램 연결, MCP 허락은 옮기지 않음)
 
@@ -22,10 +23,11 @@
 
 | | 파일 | 필요한 것 |
 |---|---|---|
-| macOS | `VaultViewer-mac-arm64.dmg` | Apple Silicon, macOS 15 이상 |
+| macOS (Apple Silicon) | `VaultViewer-mac-arm64.dmg` | M1 이후의 맥, macOS 15 이상 |
+| macOS (인텔) | `VaultViewer-mac-x64.dmg` | 인텔 맥, macOS 15 이상 |
 | Windows | `VaultViewer-windows-x64-setup.exe` | 64비트 Windows 10 2004 이상 |
 
-두 파일 모두 개발자 인증서로 서명하지 않아 처음 열 때 경고가 나옵니다.
+모두 개발자 인증서로 서명하지 않아 처음 열 때 경고가 나옵니다.
 
 - macOS: 앱을 응용 프로그램 폴더로 옮겨 한 번 연 다음, 시스템 설정 > 개인정보 보호 및 보안에서 "그래도 열기"를 누릅니다.
 - Windows: "Windows의 PC 보호" 창에서 추가 정보 > 실행을 누릅니다.
@@ -46,6 +48,8 @@ Blood의 Windows 지원은 아직 실험 단계입니다.
 ```sh
 blood check && blood test
 ./make-app.sh dmg        # macOS
+ARCH=x64 ./make-app.sh dmg   # 인텔 맥용
+mac/check.sh arm64       # 설치 파일을 열어 시험 (인텔 맥에서는 x64)
 ```
 
 ```powershell

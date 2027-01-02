@@ -2,7 +2,7 @@
 [Setup]
 AppId=local.vault-viewer
 AppName=Vault Viewer
-AppVersion=0.6.1
+AppVersion=0.7.0
 AppPublisher=Vault Viewer
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\Vault Viewer
