@@ -613,7 +613,7 @@ pub fn draw_bot_window(s: State, id: u64, mut v: ui.View<Msg>) {
                 face_button(mut v, s.setup.dark, "icon", "아이콘 바꾸기", b.icon, b.in_own, 40.0, .PickIcon(id))
                 // Looks like a title until the pointer is over it.
                 let name = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 7.0), bg: .Some(t.bg), hover_bg: .Some(t.surface), color: .Some(t.text), font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
-                v.field("name", "봇 이름", b.name, ui.FieldSpec { w: .Fixed { pt: width - 48.0 - 8.0 - 93.0 }, style: name }, |move name| .BotName { at: id, name })
+                v.field("name", "봇 이름", b.name, ui.FieldSpec { w: .Fill, style: name }, |move name| .BotName { at: id, name })
                 v.row("tune", choice_box(mut v, s.setup.dark)) { mut v =>
                     choice(mut v, s.setup.dark, "talk", "대화", !b.tuning, .TuneBot { at: id, on: false })
                     choice(mut v, s.setup.dark, "set", "설정", b.tuning, .TuneBot { at: id, on: true })
@@ -734,7 +734,7 @@ fn draw_tuning(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
                 draw_page(mut v, dark, "about", "예: 회의록을 정리하는 비서", b.about, 64.0, width, |move change| .BotAbout { at: id, change: move change })
             }
             section(mut v, dark, "brain", "AI", "이 봇이 쓸 AI입니다. 연결은 메인 창의 AI에서 합니다.", width) { mut v =>
-                choices(mut v, dark, "ais", room, 400.0) { mut v =>
+                choices(mut v, dark, "ais", room, 450.0) { mut v =>
                     for ai in CLAUDE..OPEN_API + 1 { choice(mut v, dark, "ai${ai}", ai_name(ai), ai == b.ai, .BotAi { at: id, ai }) }
                 }
             }

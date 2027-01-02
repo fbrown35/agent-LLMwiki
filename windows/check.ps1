@@ -80,7 +80,9 @@ function Find($name) { foreach ($one in $A::RootElement.FindAll('Children', (New
 function Press($name) { Wait "pressed $name" ({
     $b = Find $name
     if (!$b) { return $false }
-    $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); $true }) }
+    $how = $null
+    if ($b.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$how)) { $how.Invoke() } else { $b.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+    $true }) }
 function Windows-Open { $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition $A::ProcessIdProperty, $w.Id)).Count }
 
 Put "$vault\AGENTS.md" "# 규칙`n"
@@ -112,6 +114,8 @@ Wait 'window started a worker' { Test-Path "$data\ai-status" }
 "status: $((Get-Content "$data\ai-status") -join ' ')"
 Is 'Claude found' ((Get-Content "$data\ai-status")[0] -eq 'yes')
 Press '에이전트'
+Start-Sleep 1
+Shot 'window-agents'
 Press '열기'
 Press '중지'
 Wait 'job and its AI stopped' { $job.HasExited -and !(Get-Process claude -ErrorAction Ignore) }
@@ -134,6 +138,9 @@ Press '새 봇 만들기'
 Wait 'bot window opened' { (Windows-Open) -eq 3 }
 Start-Sleep 1
 Shot 'window-bot'
+Press '설정'
+Start-Sleep 1
+Shot 'window-set'
 Is 'still running' (!$w.HasExited)
 $null = $w.CloseMainWindow()
 Wait 'window closed' { $w.HasExited }

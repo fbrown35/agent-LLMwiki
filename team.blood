@@ -494,7 +494,7 @@ fn draw_routines(b: Bot, mut v: ui.View<Msg>, dark: bool, width: f32) {
             if open {
                 v.col("timing$i", ui.Box { gap: 12.0, pad: ui.Insets { left: STEPS_IN, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
                     para(mut v, dark, "task", r.task, room - STEPS_IN)
-                    choices(mut v, dark, "often", room - STEPS_IN, 400.0) { mut v =>
+                    choices(mut v, dark, "often", room - STEPS_IN, 450.0) { mut v =>
                         for k in 0..10 { choice(mut v, dark, "often$k", often_name(k), k == r.often, .BotRoutine { at: id, act: .Often { i, often: k } }) }
                     }
                     v.row("do", ui.Box { gap: 8.0, align: .Center }) { mut v =>

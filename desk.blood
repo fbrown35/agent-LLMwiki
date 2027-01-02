@@ -135,7 +135,7 @@ pub fn draw_agents(s: State, mut v: ui.View<Msg>) {
         }
         draw_bots(s, mut v, width)
         section(mut v, dark, "check", "검사", "봇이 노트를 고치면 이 AI가 검사하고, 문제가 있으면 봇이 다시 고칩니다.", width) { mut v =>
-            choices(mut v, dark, "checker", width - CARD_IN * 2.0, 440.0) { mut v =>
+            choices(mut v, dark, "checker", width - CARD_IN * 2.0, 500.0) { mut v =>
                 for ai in CLAUDE..NOBODY + 1 { choice(mut v, dark, "ai${ai}", ai_name(ai), ai == s.setup.checker, .Checker(ai)) }
             }
         }
